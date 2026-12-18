@@ -87,179 +87,225 @@ td.col-total{background:#f0fce8;text-align:center;padding:6px 8px}
 #toast.success{background:#3B6D11}#toast.error{background:#A32D2D}
 .turno-card{border:1px solid #e5e7eb;border-radius:10px;padding:.875rem;text-align:center;background:#fff}
 @media(max-width:600px){.header{flex-direction:column;align-items:flex-start}th,td{padding:7px 8px;font-size:12px}.venta-input{width:50px}}
+.es{font-size:12px;align-items:center;gap:8px;line-height:1.45;z-index:150}
+.es-ok,.es-guardando,.es-aviso{position:fixed;bottom:76px;left:12px;padding:5px 11px;border-radius:999px;box-shadow:0 1px 4px rgba(0,0,0,.14)}
+.es-ok{background:#EAF3DE;color:#27500A}
+.es-guardando{background:#f3f4f6;color:#4b5563}
+.es-aviso{background:#FAEEDA;color:#633806}
+.es-mal{position:sticky;top:0;background:#A32D2D;color:#fff;padding:10px 16px;font-size:13px;justify-content:center}
 </style>
-<!-- Firebase REST API config -->
+<!-- Acceso a la base (Firestore por REST, sin SDK: funciona en cualquier navegador) -->
 <script>
-// Firebase REST API - sin SDK, funciona en cualquier browser
 const FB_PROJECT = 'nochero-stock';
 const FB_API_KEY = 'AIzaSyBnuu5MZYI_E8qKWGjgEpjX638lzYK_nMY';
 const FB_BASE = `https://firestore.googleapis.com/v1/projects/${FB_PROJECT}/databases/(default)/documents/nochero`;
 
-async function fbSave(docName, data){
-  try{
-    // PATCH crea o actualiza el documento si no existe
-    const url = `${FB_BASE}/${docName}?key=${FB_API_KEY}&updateMask.fieldPaths=data&updateMask.fieldPaths=updatedAt`;
-    const body = {
-      fields: {
-        data: { stringValue: JSON.stringify(data) },
-        updatedAt: { integerValue: String(Date.now()) }
-      }
-    };
-    const res = await fetch(url, {
-      method: 'PATCH',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(body)
-    });
-    if(!res.ok){
-      const err = await res.json();
-      console.warn('fbSave error:', err);
-    }
-  } catch(e){ console.warn('fbSave error:', e); }
+// Esta capa es la misma que usa Combustibles Cierre. La regla de oro: una lectura que
+// FALLA no es lo mismo que "no hay nada". Nunca se guarda encima de la base una copia
+// local entera; toda escritura parte de leer lo que hay en ese momento.
+let FB_TIMEOUT_MS = 20000;            // un pedido que no responde se corta a los 20 segundos
+let FB_ESPERAS = [500, 1500];         // pausas antes de reintentar un pedido que falló por la red
+let _precondicionesSirven = true;     // si la base no aceptara escrituras condicionales, se comprueba a mano
+let _desfaseReloj = 0;                // hora real (la del servidor) menos la de esta computadora, en ms
+let _desfaseMedido = false;
+
+function dormir(ms){ return new Promise(r=>setTimeout(r, ms)); }
+function msgError(e){ return String((e && e.message) || e || 'error'); }
+
+// Cada respuesta de la base trae la hora del servidor. Con eso la plataforma sabe la hora
+// real aunque el reloj de la computadora esté mal puesto (ver ahoraAR).
+function anotarHoraServidor(fecha){
+  if(!fecha) return;
+  const t = Date.parse(fecha);
+  if(!isFinite(t) || t < 1700000000000) return;   // fecha absurda: no se usa
+  _desfaseReloj = t - Date.now();
+  _desfaseMedido = true;
 }
 
-async function fbLoad(docName){
+// Hace un pedido y lee la respuesta entera, con tope de tiempo. Tira si la red falla.
+async function pedir(url, opciones){
+  const ctl = (typeof AbortController!=='undefined') ? new AbortController() : null;
+  const corte = ctl ? setTimeout(()=>{ try{ ctl.abort(); }catch(e){} }, FB_TIMEOUT_MS) : null;
   try{
-    const url = `${FB_BASE}/${docName}?key=${FB_API_KEY}`;
-    const res = await fetch(url);
-    if(res.status===404) return null; // documento no existe todavía
-    if(!res.ok) return null;
-    const json = await res.json();
-    const val = json?.fields?.data?.stringValue;
-    return val ? JSON.parse(val) : null;
-  } catch(e){ console.warn('fbLoad error:', e); return null; }
+    const res = await fetch(url, Object.assign({}, opciones||{}, ctl ? {signal:ctl.signal} : {}));
+    let json = null;
+    try{ json = await res.json(); }catch(e){ json = null; }   // una página HTML (portal, proxy) o un cuerpo cortado
+    let fecha = null;
+    try{ fecha = (res.headers && res.headers.get) ? res.headers.get('date') : null; }catch(e){}
+    return {status:res.status, ok:!!res.ok, json, fecha};
+  } finally { if(corte) clearTimeout(corte); }
 }
 
-// Inicializar documentos vacíos en Firebase si no existen
-async function fbInit(){
-  const docs = ['sales','cierres','passes','bloqueados','turnosActivos'];
-  for(const d of docs){
-    const existing = await fbLoad(d);
-    if(existing===null){
-      // Crear con datos del localStorage actual
-      const localData = localStorage.getItem(`nv4_${d}`);
-      const data = localData ? JSON.parse(localData) : {};
-      await fbSave(d, data);
-      console.log('fbInit created:', d);
-    }
+// Lee un documento.
+//   {ok:true, existe:true,  datos, version, texto}   version = marca de la última modificación
+//   {ok:true, existe:false, datos:null, version:null}   solo si la BASE dijo que no existe
+//   {ok:false, error, transitorio}                      no se pudo leer (¡no es lo mismo que vacío!)
+async function fbLeerUnaVez(docName, base){
+  let r;
+  try{ r = await pedir(`${base}/${docName}?key=${FB_API_KEY}`, {cache:'no-store'}); }
+  catch(e){ return {ok:false, transitorio:true, error:(e && e.name==='AbortError') ? 'la base tardó demasiado en responder' : 'no hay conexión con la base'}; }
+  const err = r.json && r.json.error;
+  if(r.status===404){
+    if(err && err.status==='NOT_FOUND'){ anotarHoraServidor(r.fecha); return {ok:true, existe:false, datos:null, version:null, texto:null}; }
+    return {ok:false, transitorio:true, error:'respuesta inesperada (no es de la base)'};
+  }
+  if(!r.ok) return {ok:false, transitorio:(r.status===408 || r.status===429 || r.status>=500), status:r.status,
+                    error:(err && err.message) ? String(err.message) : ('la base respondió HTTP '+r.status)};
+  if(!r.json || typeof r.json!=='object' || typeof r.json.name!=='string')
+    return {ok:false, transitorio:true, error:'respuesta inesperada (no es de la base)'};
+  anotarHoraServidor(r.fecha);
+  const val = r.json.fields && r.json.fields.data && r.json.fields.data.stringValue;
+  let datos = null;
+  if(typeof val==='string' && val!==''){
+    try{ datos = JSON.parse(val); }
+    catch(e){ return {ok:false, transitorio:false, danado:true, error:'el documento "'+docName+'" está dañado y no se puede leer'}; }
+  }
+  return {ok:true, existe:true, datos, version:r.json.updateTime||null, texto:(typeof val==='string' ? val : null)};
+}
+async function fbLeer(docName, base){
+  base = base || FB_BASE;
+  for(let i=0;;i++){
+    const r = await fbLeerUnaVez(docName, base);
+    if(r.ok || !r.transitorio || i>=FB_ESPERAS.length) return r;
+    await dormir(FB_ESPERAS[i]);
   }
 }
 
-// Polling para tiempo real (cada 5 segundos)
-let _pollingInterval = null;
-function startPolling(){
-  if(_pollingInterval) return;
-  _pollingInterval = setInterval(async ()=>{
-    if(!currentUser) return;
-    try{
-      // Cargar todos los datos en tiempo real
-      const [sales, cierres, activos, bloqueados] = await Promise.all([
-        fbLoad('sales'),
-        fbLoad('cierres'),
-        fbLoad('turnosActivos'),
-        fbLoad('bloqueados')
-      ]);
-      let changed = false;
-      if(sales){
-        const prev = localStorage.getItem('nv4_sales');
-        const next = JSON.stringify(sales);
-        if(prev !== next){ localStorage.setItem('nv4_sales', next); changed = true; }
-      }
-      if(cierres){
-        const prev = localStorage.getItem('nv4_cierres');
-        const next = JSON.stringify(cierres);
-        if(prev !== next){ localStorage.setItem('nv4_cierres', next); changed = true; }
-      }
-      if(activos){
-        const prev = JSON.stringify(window._turnosActivos||{});
-        const next = JSON.stringify(activos);
-        if(prev !== next){ window._turnosActivos = activos; changed = true; }
-      }
-      if(bloqueados){
-        const prev = localStorage.getItem('nv4_bloqueados');
-        const next = JSON.stringify(bloqueados);
-        if(prev !== next){ localStorage.setItem('nv4_bloqueados', next); changed = true; }
-      }
-      if(changed){
-        // Actualizar UI según la pantalla actual
-        if(currentUser?.role==='admin'){
-          if(admSection==='resumen') renderAdmContent();
-        } else {
-          renderOpTable(); updateCierreBar();
-        }
-      }
-    } catch(e){}
-  }, 3000);
-}
-function stopPolling(){
-  if(_pollingInterval){ clearInterval(_pollingInterval); _pollingInterval = null; }
+// Una escritura. cond = {version:'…'} (solo si sigue en esa versión) · {noExiste:true} · null
+//   {ok:true, version, eco}        entró (eco = lo que quedó guardado, según la base)
+//   {ok:false, conflicto:true}     no entró: alguien modificó el documento antes
+//   {ok:false, incierto:true}      no se sabe si entró (corte, demora, respuesta rara)
+//   {ok:false, error, status}      la base la rechazó
+async function fbEscribirUnaVez(docName, texto, base, cond){
+  let url = `${base}/${docName}?key=${FB_API_KEY}&updateMask.fieldPaths=data&updateMask.fieldPaths=updatedAt`;
+  const conCond = !!(cond && (cond.version || cond.noExiste));
+  if(conCond) url += cond.version ? ('&currentDocument.updateTime='+encodeURIComponent(cond.version)) : '&currentDocument.exists=false';
+  const body = JSON.stringify({fields:{data:{stringValue:texto}, updatedAt:{integerValue:String(Date.now())}}});
+  let r;
+  try{ r = await pedir(url, {method:'PATCH', headers:{'Content-Type':'application/json'}, body}); }
+  catch(e){ return {ok:false, incierto:true, error:(e && e.name==='AbortError') ? 'la base tardó demasiado en responder' : 'no hay conexión con la base'}; }
+  if(r.ok){
+    if(!r.json || typeof r.json.name!=='string') return {ok:false, incierto:true, error:'respuesta inesperada (no es de la base)'};
+    anotarHoraServidor(r.fecha);
+    const eco = r.json.fields && r.json.fields.data && r.json.fields.data.stringValue;
+    return {ok:true, version:r.json.updateTime||null, eco:(typeof eco==='string' ? eco : null)};
+  }
+  const err = r.json && r.json.error;
+  if(!err) return {ok:false, incierto:true, error:'respuesta inesperada (HTTP '+r.status+', no es de la base)'};
+  const estado = String(err.status||'');
+  const mensaje = err.message ? String(err.message) : ('la base respondió HTTP '+r.status);
+  if(r.status===408 || r.status===429 || r.status>=500) return {ok:false, incierto:true, error:mensaje, status:r.status};
+  if(conCond && (estado==='FAILED_PRECONDITION' || estado==='ABORTED' || estado==='ALREADY_EXISTS' || estado==='NOT_FOUND'))
+    return {ok:false, conflicto:true, error:mensaje};
+  return {ok:false, error:mensaje, status:r.status, estado, conCond};
 }
 
-async function syncFromFirebase(){
-  try{
-    const [sales, cierres, passes, bloqueados, activos, corte] = await Promise.all([
-      fbLoad('sales'), fbLoad('cierres'), fbLoad('passes'),
-      fbLoad('bloqueados'), fbLoad('turnosActivos'), fbLoad('planillaCorte')
-    ]);
-    if(corte && corte.num) localStorage.setItem('nv4_planilla_corte', String(corte.num));
-    if(sales) localStorage.setItem('nv4_sales', JSON.stringify(sales));
-    if(cierres) localStorage.setItem('nv4_cierres', JSON.stringify(cierres));
-    if(passes) localStorage.setItem('nv4_passes', JSON.stringify(passes));
-    if(bloqueados) localStorage.setItem('nv4_bloqueados', JSON.stringify(bloqueados));
-    if(activos) window._turnosActivos = activos;
-  } catch(e){ console.warn('syncFromFirebase error:', e); }
-}
-
-async function marcarTurnoActivo(user){
-  try{
-    // Leer activos actuales de Firebase primero
-    const current = await fbLoad('turnosActivos') || {};
-    current[`T${T.num}`] = {user: user.name, cargo: user.cargo||'', desde: Date.now()};
-    window._turnosActivos = current;
-    await fbSave('turnosActivos', current);
-    console.log('Turno marcado activo:', T.num, user.name);
-  } catch(e){ console.warn('marcarTurnoActivo error:', e); }
-}
-
-async function marcarTurnoInactivo(){
-  try{
-    const current = await fbLoad('turnosActivos') || {};
-    delete current[`T${T.num}`];
-    window._turnosActivos = current;
-    await fbSave('turnosActivos', current);
-  } catch(e){}
-}
-
-// Heartbeat: actualiza timestamp cada 30s para indicar que sigue activo
-let _heartbeatInterval = null;
-function startHeartbeat(user){
-  stopHeartbeat();
-  _heartbeatInterval = setInterval(async ()=>{
-    try{
-      const current = await fbLoad('turnosActivos') || {};
-      // Limpiar sesiones viejas (más de 2 horas sin heartbeat)
-      const ahora = Date.now();
-      for(const k of Object.keys(current)){
-        if(ahora - (current[k].desde||0) > 2*3600*1000) delete current[k];
+// Escribe 'texto' solo si el documento sigue como estaba cuando se lo leyó ('leido' es lo
+// que devolvió fbLeer). Resuelve los casos turbios sin suponer nada.
+async function fbEscribirSiNoCambio(docName, texto, base, leido){
+  const sigueIgual = (x) => x.existe===leido.existe && x.version===leido.version && x.texto===leido.texto;
+  let ultimo = {ok:false, error:'no se pudo guardar'};
+  for(let vuelta=0; vuelta<=FB_ESPERAS.length; vuelta++){
+    if(vuelta>0) await dormir(FB_ESPERAS[vuelta-1]);
+    let cond = leido.existe ? {version:leido.version} : {noExiste:true};
+    if(!_precondicionesSirven || (leido.existe && !leido.version)){
+      // Sin escritura condicional: se comprueba a mano, releyendo justo antes de escribir
+      const antes = await fbLeer(docName, base);
+      if(!antes.ok) return {ok:false, error:antes.error};
+      if(!sigueIgual(antes)) return {ok:false, conflicto:true};
+      cond = null;
+    }
+    let r = await fbEscribirUnaVez(docName, texto, base, cond);
+    if(r.ok || r.conflicto) return r;
+    // No se sabe si entró, o la base rechazó el pedido: se relee para decidir con certeza
+    const ahora = await fbLeer(docName, base);
+    if(!ahora.ok) return {ok:false, error:r.error||ahora.error, incierto:true};
+    if(ahora.existe && ahora.texto===texto) return {ok:true, version:ahora.version, eco:ahora.texto};   // sí había entrado
+    if(!sigueIgual(ahora)) return {ok:false, conflicto:true};                                           // lo cambió otro
+    ultimo = r;
+    if(r.incierto) continue;                                                                             // no entró: se reintenta
+    if(cond && r.status===400 && !/exceeds the maximum|maximum allowed size|is longer than/i.test(String(r.error))){
+      // La base rechazó una escritura con condición y el documento no cambió: puede que no
+      // acepte la condición. Se prueba sin ella (recién se comprobó que nadie lo tocó).
+      r = await fbEscribirUnaVez(docName, texto, base, null);
+      if(!r.ok && r.incierto){
+        const d = await fbLeer(docName, base);
+        if(d.ok && d.existe && d.texto===texto) r = {ok:true, version:d.version, eco:d.texto};
       }
-      current[`T${T.num}`] = {user: user.name, cargo: user.cargo||'', desde: ahora};
-      window._turnosActivos = current;
-      await fbSave('turnosActivos', current);
-    } catch(e){}
-  }, 30000);
-}
-function stopHeartbeat(){
-  if(_heartbeatInterval){ clearInterval(_heartbeatInterval); _heartbeatInterval = null; }
+      if(r.ok){ _precondicionesSirven = false; console.warn('La base no aceptó la escritura condicional: se sigue comprobando a mano antes de cada guardado.'); return r; }
+      return {ok:false, error:r.error||ultimo.error, status:r.status};
+    }
+    return r;   // rechazo definitivo (tamaño, permisos…)
+  }
+  return {ok:false, error:ultimo.error||'no se pudo guardar'};
 }
 
-function subscribeRealtime(){
-  startPolling();
+// Para que el "mutar" de fbActualizar pueda decir "no hay nada que guardar" (o "no corresponde")
+function fbCancelar(info){ return Object.assign({__cancelar:true}, info||{}); }
+
+// LEER → MODIFICAR → ESCRIBIR. 'mutar' recibe lo guardado (o null si el documento no existe)
+// y devuelve el valor nuevo COMPLETO, o fbCancelar({...}) para no escribir.
+// Puede llamarse más de una vez (si otra pantalla guardó en el medio), así que tiene que
+// calcular todo a partir de lo que recibe.
+//   {ok:true, datos, version}
+//   {ok:false, cancelado:true, ...info}
+//   {ok:false, error, etapa:'leer'|'escribir'|'mutar', incierto}
+async function fbActualizar(docName, mutar, base){
+  base = base || FB_BASE;
+  let rechazado = null, sinMotivo = 0;
+  for(let vuelta=0; vuelta<6; vuelta++){
+    const leido = await fbLeer(docName, base);
+    if(!leido.ok) return {ok:false, error:leido.error, etapa:'leer'};
+    // Red de seguridad: si la base rechazó la escritura diciendo "alguien lo cambió" pero el
+    // documento está idéntico a como se lo había leído, la condición no está funcionando como
+    // debe. A la segunda vez seguida se pasa a comprobar a mano (releer justo antes de
+    // escribir), para que la plataforma nunca quede sin poder guardar.
+    if(rechazado && leido.existe===rechazado.existe && leido.version===rechazado.version && leido.texto===rechazado.texto){
+      if(++sinMotivo>=2 && _precondicionesSirven){
+        _precondicionesSirven = false;
+        console.warn('La base rechazó dos veces una escritura condicional sin que el documento hubiera cambiado: se sigue comprobando a mano antes de cada guardado.');
+      }
+    } else sinMotivo = 0;
+    rechazado = null;
+    let nuevo;
+    try{ nuevo = await mutar(leido.existe ? leido.datos : null, leido); }
+    catch(e){ console.warn('fbActualizar:', docName, e); return {ok:false, error:'error interno al preparar el guardado ('+msgError(e)+')', etapa:'mutar'}; }
+    if(nuevo && nuevo.__cancelar) return Object.assign({ok:false, cancelado:true}, nuevo);
+    if(nuevo===undefined || nuevo===null) return {ok:false, error:'error interno: no había nada para guardar', etapa:'mutar'};
+    const texto = JSON.stringify(nuevo);
+    if(leido.existe && leido.texto===texto) return {ok:true, datos:nuevo, version:leido.version, sinCambios:true};
+    const r = await fbEscribirSiNoCambio(docName, texto, base, leido);
+    if(r.ok){
+      // La base devuelve lo que quedó guardado: tiene que ser EXACTAMENTE lo que se envió.
+      // (Si no lo devolviera, se relee para comprobarlo.)
+      let guardado = r.eco;
+      if(guardado===null || guardado===undefined){ const v = await fbLeer(docName, base); guardado = v.ok ? v.texto : null; }
+      if(guardado!==texto) return {ok:false, error:'no se pudo confirmar que la base guardó lo enviado', etapa:'verificar', incierto:true};
+      return {ok:true, datos:nuevo, version:r.version, texto};
+    }
+    if(r.conflicto){ rechazado = leido; await dormir(30 + Math.floor(Math.random()*120)); continue; }
+    return {ok:false, error:r.error||'no se pudo guardar', etapa:'escribir', incierto:!!r.incierto, status:r.status};
+  }
+  return {ok:false, error:'hay otra pantalla guardando al mismo tiempo; probá de nuevo en unos segundos', etapa:'escribir', conflicto:true};
 }
 
-// Para operadores: sincronizar sales periódicamente también
-// (para ver el stock actualizado si otro operador vendió en el mismo turno)
+// Escritura simple, sin condición: para lo que "gana el último" es lo correcto (precios
+// vigentes, estado del kerosene, copias de respaldo). Reintenta si la red falla.
+async function fbGuardar(docName, data, base){
+  base = base || FB_BASE;
+  const texto = JSON.stringify(data);
+  for(let i=0;;i++){
+    const r = await fbEscribirUnaVez(docName, texto, base, null);
+    if(r.ok) return {ok:true, version:r.version};
+    if(!r.incierto || i>=FB_ESPERAS.length) return {ok:false, error:r.error||'no se pudo guardar'};
+    await dormir(FB_ESPERAS[i]);
+  }
+}
 </script>
 </head>
 <body>
+<div id="aviso-version"></div>
+<div id="estado-sync" class="es" style="display:none"></div>
 <div id="toast"></div>
 <div id="modal"></div>
 
@@ -363,6 +409,9 @@ const START_TI=0; // mañana
 const P0=19186;   // primera planilla
 const TURNOS=['mañana','tarde','noche'];
 const CATS=['Lubricantes','Minimercado','Gas + Hielo'];
+const APP_VERSION = '2026.12.18.1';
+// Identifica a ESTA pantalla (esta pestaña, desde que se abrió) entre todas las que usan la plataforma
+const SESION = Math.random().toString(36).slice(2,10) + Date.now().toString(36).slice(-5);
 
 // Usuarios base: viven en el código y son el piso seguro del login.
 // Nunca se borran (si alguien deja de trabajar se BLOQUEA), así el acceso jamás
@@ -393,34 +442,327 @@ function aplicarUsuarios(extra){
   }
 }
 async function cargarUsuariosExtra(){
-  try{
-    const extra = await fbLoad('usuariosExtra'); // misma base que comparte con Combustibles
-    if(extra){ aplicarUsuarios(extra); localStorage.setItem('nv4_usuariosExtra', JSON.stringify(extra)); }
-  }catch(e){
-    // Sin conexión: usar la última copia local si existe
-    try{ const c=JSON.parse(localStorage.getItem('nv4_usuariosExtra')||'null'); if(c) aplicarUsuarios(c); }catch(_){}
+  const r = await fbLeer('usuariosExtra'); // la misma lista que usa Combustibles Cierre
+  if(r.ok){
+    const extra = (r.existe && Array.isArray(r.datos)) ? r.datos : [];
+    aplicarUsuarios(extra); guardarLocal('nv4_usuariosExtra', extra);
+  } else {
+    // Sin conexión: se usa la última copia que quedó en esta computadora
+    const c = leerLocal('nv4_usuariosExtra', null);
+    if(Array.isArray(c)) aplicarUsuarios(c);
   }
 }
 
 // ═══════════════════════════════════════════════════
-// STORAGE — Firebase + localStorage fallback
+// DATOS — la base es la verdad; esta computadora guarda una copia y lo que falta subir
 // ═══════════════════════════════════════════════════
+// Cómo funciona:
+//  · Cada venta, corrección o cierre es una OPERACIÓN chica ("sumar 2 a tal producto de tal
+//    planilla"). Se anota al instante en esta computadora y se manda a la base.
+//  · Para aplicarla se LEE el documento de la base, se le aplica la operación y se guarda
+//    solo si nadie lo cambió en el medio (si alguien lo cambió, se relee y se vuelve a
+//    aplicar). Así dos pantallas no se pisan, y si se corta internet nada se pierde: lo
+//    pendiente queda anotado acá y sube solo cuando vuelve la conexión.
+//  · Cada operación lleva un número. El documento anota hasta cuál aplicó de cada pantalla
+//    (_ses), así una operación nunca entra dos veces aunque se pierda la respuesta.
+//  · Lo que se ve en pantalla = lo último que se leyó de la base + lo pendiente de subir.
+// Nunca se guarda en la base una copia local entera: eso es lo que antes podía borrar todo
+// si una lectura fallaba justo al ingresar.
+function leerLocal(clave, defecto){
+  try{
+    const v = localStorage.getItem(clave);
+    if(v===null || v===undefined || v==='') return defecto;
+    const j = JSON.parse(v);
+    return (j===null || j===undefined) ? defecto : j;
+  }catch(e){ return defecto; }
+}
+function guardarLocal(clave, valor){ try{ localStorage.setItem(clave, JSON.stringify(valor)); return true; }catch(e){ return false; } }
+function esMapa(x){ return !!x && typeof x==='object' && !Array.isArray(x); }
+function copia(x){ return JSON.parse(JSON.stringify(x)); }
+
+const DOCS_VIVOS = ['sales','cierres'];
+const OP_PREFIJO = 'nv5_op_';
+const DIAS_MARCA = 15;                       // cuánto se recuerda hasta dónde aplicó cada pantalla
+let _seq = 0, _ultimoOrden = 0, _soloMemoria = false;
+let _opsMem = [];                            // operaciones que el navegador no dejó anotar (quedan solo en memoria)
+const _remoto = {sales:{}, cierres:{}};      // último contenido conocido de la base
+const _versionRemoto = {sales:0, cierres:0}; // de cuándo es ese contenido (para no retroceder)
+const _vista = {sales:{}, cierres:{}};       // lo que se muestra: base + pendiente
+const _vistaTxt = {sales:'{}', cierres:'{}'};
+
+// Todas las operaciones que todavía no constan en la base, en el orden en que se hicieron
+function opsPendientes(doc){
+  const lista = [], rotas = [];
+  try{
+    const claves = [];
+    for(let i=0;i<localStorage.length;i++){ const c = localStorage.key(i); if(c && c.indexOf(OP_PREFIJO)===0) claves.push(c); }
+    claves.forEach(c=>{
+      try{
+        const op = JSON.parse(localStorage.getItem(c));
+        if(op && op.ses && op.n>0 && op.doc && op.tipo) lista.push(op); else rotas.push(c);
+      }catch(e){ rotas.push(c); }
+    });
+    rotas.forEach(c=>{ try{ localStorage.removeItem(c); }catch(e){} });
+  }catch(e){}
+  _opsMem.forEach(op=>{ if(!lista.some(x=>x.ses===op.ses && x.n===op.n)) lista.push(op); });
+  lista.sort((a,b)=> ((a.o||0)-(b.o||0)) || (a.ses<b.ses ? -1 : a.ses>b.ses ? 1 : 0) || (a.n-b.n));
+  return doc ? lista.filter(op=>op.doc===doc) : lista;
+}
+function quitarOp(op){
+  try{ localStorage.removeItem(OP_PREFIJO+op.ses+'-'+op.n); }catch(e){}
+  _opsMem = _opsMem.filter(x=>!(x.ses===op.ses && x.n===op.n));
+}
+function marcaDe(m, ses){ const r = (esMapa(m) && esMapa(m._ses)) ? m._ses[ses] : null; return (r && Number(r.n)) || 0; }
+
+// Aplica UNA operación sobre el contenido de un documento
+function aplicarOp(doc, m, op){
+  if(doc==='sales'){
+    if((op.tipo!=='sumar' && op.tipo!=='poner') || !op.k || !op.cat || !op.id) return;
+    const qty = Number(op.qty)||0;
+    if(!esMapa(m[op.k])) m[op.k] = {};
+    if(!esMapa(m[op.k][op.cat])) m[op.k][op.cat] = {};
+    const celda = m[op.k][op.cat];
+    const v = (op.tipo==='sumar') ? (Number(celda[op.id])||0) + qty : qty;
+    if(v>0) celda[op.id] = v; else delete celda[op.id];
+  } else if(doc==='cierres'){
+    // Si la planilla ya figura cerrada (desde otra pantalla), ese cierre no se pisa
+    if(op.tipo==='cerrar' && op.k && esMapa(op.datos) && !esMapa(m[op.k])) m[op.k] = Object.assign({}, op.datos, {idCierre:op.uid});
+  }
+}
+// Aplica, en orden, las operaciones que el documento todavía no tiene. Con marcar=true deja
+// anotado hasta cuál aplicó de cada pantalla (es lo que se guarda en la base).
+function aplicarOps(doc, m, ops, marcar){
+  m = esMapa(m) ? m : {};
+  const reg = esMapa(m._ses) ? m._ses : {};
+  const ahora = marcar ? ahoraReal() : 0;
+  let aplicadas = 0;
+  ops.forEach(op=>{
+    if(!op || op.doc!==doc) return;
+    if(op.n <= ((esMapa(reg[op.ses]) && Number(reg[op.ses].n)) || 0)) return;      // esa ya estaba
+    aplicarOp(doc, m, op);
+    reg[op.ses] = {n:op.n, t:ahora};
+    aplicadas++;
+  });
+  if(marcar && aplicadas){
+    const viejo = ahora - DIAS_MARCA*86400000;
+    Object.keys(reg).forEach(x=>{ if(!esMapa(reg[x]) || !(Number(reg[x].t) > viejo)) delete reg[x]; });
+    m._ses = reg;
+  }
+  return m;
+}
+function sinMarcas(m){ const r = {}; Object.keys(m).forEach(k=>{ if(k!=='_ses') r[k] = m[k]; }); return r; }
+function congelar(o){ if(o && typeof o==='object' && !Object.isFrozen(o)){ Object.freeze(o); Object.keys(o).forEach(k=>congelar(o[k])); } return o; }
+
+// Recalcula lo que se muestra de un documento. Devuelve true si cambió.
+function refrescarVista(doc){
+  let v;
+  try{ v = sinMarcas(aplicarOps(doc, copia(_remoto[doc]||{}), opsPendientes(doc), false)); }
+  catch(e){ console.warn('refrescarVista:', doc, e); return false; }
+  const txt = JSON.stringify(v);
+  if(txt===_vistaTxt[doc]) return false;
+  _vista[doc] = congelar(v); _vistaTxt[doc] = txt;
+  // La copia con el nombre que usaba la versión anterior se mantiene al día: si alguna vez
+  // hubiera que volver atrás, esa versión arrancaría con datos actuales y no con viejos.
+  try{ localStorage.setItem('nv4_'+doc, txt); }catch(e){}
+  return true;
+}
+// "2026-12-18T16:52:36.763577Z" → microsegundos (para saber cuál de dos lecturas es más nueva)
+function microsDe(v){
+  const m = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?Z$/.exec(String(v||''));
+  if(!m) return 0;
+  const seg = Date.parse(m[1]+'Z');
+  return isFinite(seg) ? seg*1000 + Number(((m[2]||'')+'000000').slice(0,6)) : 0;
+}
+// Toma como bueno un contenido que vino de la base. Devuelve true si cambió lo que se ve.
+function adoptarRemoto(doc, datos, version){
+  const us = microsDe(version);
+  if(us && us < _versionRemoto[doc]) return false;          // es más viejo que lo que ya se tiene
+  if(us && us === _versionRemoto[doc]) return refrescarVista(doc);   // la base no cambió desde la última vez
+  if(us) _versionRemoto[doc] = us;
+  _remoto[doc] = esMapa(datos) ? datos : {};
+  guardarLocal('nv5_base_'+doc, _remoto[doc]);
+  // Lo que la base ya tiene aplicado deja de estar pendiente
+  opsPendientes(doc).forEach(op=>{ if(op.n <= marcaDe(_remoto[doc], op.ses)) quitarOp(op); });
+  return refrescarVista(doc);
+}
+(function iniciarDatos(){
+  DOCS_VIVOS.forEach(doc=>{
+    let base = leerLocal('nv5_base_'+doc, null);
+    if(!esMapa(base)) base = leerLocal('nv4_'+doc, {});     // primera vez con esta versión: la copia que dejó la anterior
+    _remoto[doc] = esMapa(base) ? base : {};
+    refrescarVista(doc);
+  });
+})();
+
+// Anota una operación: se ve al instante en pantalla y sale hacia la base.
+function encolar(datos){
+  const op = Object.assign({}, datos, {ses:SESION, n:++_seq});
+  op.uid = op.ses+'-'+op.n;                      // identificador de la operación (op.id es el producto)
+  op.o = _ultimoOrden = Math.max(Date.now(), _ultimoOrden+1);
+  let anotada = false;
+  if(!_soloMemoria){
+    try{ localStorage.setItem(OP_PREFIJO+op.uid, JSON.stringify(op)); anotada = true; }
+    catch(e){ _soloMemoria = true; }       // el navegador no deja guardar: desde acá, todo en memoria
+  }
+  if(!anotada) _opsMem.push(op);
+  refrescarVista(op.doc);
+  pintarEstadoSync();
+  sincronizar();
+  return op;
+}
+
+let _sincronizando = false, _pideOtra = false, _promesaSync = Promise.resolve(true);
+let _fallasSeguidas = 0, _ultimoError = '', _ultimaSubida = null;
+// Un ciclo: sube lo pendiente y trae lo último de la base. Nunca tira.
+// Resuelve true si no quedó nada pendiente ni falló ninguna lectura.
+function sincronizar(){
+  if(_sincronizando){ _pideOtra = true; return _promesaSync; }
+  _sincronizando = true;
+  _promesaSync = (async()=>{
+    let todoBien = true, cambio = false;
+    try{
+      do{
+        _pideOtra = false; todoBien = true;
+        for(const doc of DOCS_VIVOS){
+          let r;
+          if(opsPendientes(doc).length){
+            pintarEstadoSync();
+            r = await fbActualizar(doc, (m)=> aplicarOps(doc, m, opsPendientes(doc), true));
+            if(r.ok){ if(adoptarRemoto(doc, r.datos, r.version)) cambio = true; _ultimaSubida = ahoraAR().hhmm; }
+          } else {
+            r = await fbLeer(doc);
+            if(r.ok && adoptarRemoto(doc, r.existe ? r.datos : {}, r.version)) cambio = true;
+          }
+          if(!r.ok){ todoBien = false; _ultimoError = r.error || 'sin detalle'; }
+        }
+      } while(_pideOtra);
+    }catch(e){ console.warn('sincronizar:', e); todoBien = false; _ultimoError = msgError(e); }
+    finally{ _sincronizando = false; }
+    _fallasSeguidas = todoBien ? 0 : _fallasSeguidas+1;
+    pintarEstadoSync();
+    if(cambio) repintarPorDatosNuevos();
+    return todoBien && !opsPendientes().length;
+  })();
+  return _promesaSync;
+}
+// Antes de una operación del administrador: que no quede nada de esta computadora sin subir
+async function baseAlDia(){
+  if(!opsPendientes().length) return true;
+  await sincronizar();
+  return !opsPendientes().length;
+}
+// Lo que cambia poco: quién tiene abierto cada turno (solo le interesa al administrador)
+// y desde qué planilla se cuenta el stock.
+async function traerLoLento(){
+  try{
+    const esAdmin = !!(currentUser && currentUser.role==='admin');
+    const [rk, ra] = await Promise.all([fbLeer('planillaCorte'), esAdmin ? fbLeer('turnosActivos') : Promise.resolve(null)]);
+    let cambio = false;
+    if(rk.ok && rk.existe && rk.datos && rk.datos.num){
+      const v = String(rk.datos.num);
+      if(localStorage.getItem('nv4_planilla_corte')!==v){ try{ localStorage.setItem('nv4_planilla_corte', v); }catch(e){} cambio = true; }
+    }
+    if(ra && ra.ok){
+      const nuevo = (ra.existe && esMapa(ra.datos)) ? ra.datos : {};
+      if(JSON.stringify(nuevo)!==JSON.stringify(window._turnosActivos||{})){ window._turnosActivos = nuevo; cambio = true; }
+    }
+    if(cambio) repintarPorDatosNuevos();
+  }catch(e){ console.warn('traerLoLento:', e); }
+}
+
+// ═══ Copias de seguridad ═══
+// Una vez por día (en el primer ingreso) se guarda una copia de las ventas y los cierres en
+// documentos aparte: siete copias que van rotando, una por día de la semana. Va por detrás
+// y nunca frena nada. Solo se copia lo que se pudo LEER completo de la base.
+async function respaldoDiario(){
+  try{
+    const hoy = ahoraAR().fk;
+    const re = await fbLeer('respaldoDiario');
+    if(!re.ok) return;
+    const est = (re.existe && esMapa(re.datos)) ? re.datos : {};
+    if(est.ultimo === hoy) return;                                   // la de hoy ya está hecha
+    const [rs, rc] = await Promise.all([fbLeer('sales'), fbLeer('cierres')]);
+    if(!rs.ok || !rc.ok || !rs.existe || !rc.existe || !esMapa(rs.datos) || !esMapa(rc.datos)) return;
+    const dia = new Date(hoy+'T12:00:00').getDay();
+    const hecho = hoy+' '+ahoraAR().hhmm;
+    const a = await fbGuardar('sales_respaldo_d'+dia, {hecho, datos:sinMarcas(rs.datos)});
+    const b = await fbGuardar('cierres_respaldo_d'+dia, {hecho, datos:sinMarcas(rc.datos)});
+    if(!a.ok || !b.ok) return;
+    const copias = Object.assign({}, esMapa(est.copias) ? est.copias : {}); copias['d'+dia] = hoy;
+    await fbGuardar('respaldoDiario', {ultimo:hoy, copias});
+  }catch(e){ console.warn('respaldoDiario:', e); }
+}
+// Baja TODO a un archivo, para tener una copia fuera de la plataforma. O baja completo, o avisa.
+async function descargarRespaldo(){
+  try{
+    toast('Armando el respaldo…');
+    const leer = async (doc)=>{ const r = await fbLeer(doc); if(!r.ok) throw new Error('no se pudo leer "'+doc+'": '+r.error); return r.existe ? r.datos : null; };
+    const ventas = sinMarcas(await leer('sales') || {}), cierres = sinMarcas(await leer('cierres') || {});
+    const datos = {
+      estacion: 'Valle María — Stock Nochero',
+      generado: ahoraAR().fk + ' ' + ahoraAR().hhmm,
+      version: APP_VERSION,
+      turnosConVentas: Object.keys(ventas).length,
+      turnosCerrados: Object.keys(cierres).length,
+      puntoDePartidaStock: await leer('planillaCorte'),
+      ventas, cierres,
+    };
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(datos, null, 1)], {type:'application/json'}));
+    a.download = `respaldo-stock-nochero-${ahoraAR().fk}.json`;
+    document.body.appendChild(a); a.click(); a.remove();
+    toast(`✓ Respaldo descargado: ${datos.turnosCerrados} cierres y ${datos.turnosConVentas} turnos con ventas`,'success');
+  }catch(e){
+    console.warn('descargarRespaldo:', e);
+    toast('No se bajó el respaldo: '+msgError(e),'error');
+  }
+}
+
+// Llegó algo nuevo de la base: se actualiza lo que está en pantalla
+function repintarPorDatosNuevos(){
+  try{
+    if(!currentUser){ recalcularTurno(); pintarLoginInfo(); return; }
+    if(currentUser.role==='admin'){ if(admSection==='resumen') renderAdmContent(); }
+    else repintarOperadorConservando();
+  }catch(e){ console.warn('repintar:', e); }
+}
+// Repinta la tabla del empleado SIN borrarle lo que esté escribiendo
+function repintarOperadorConservando(){
+  const a = document.activeElement;
+  if(a && a.classList && a.classList.contains('total-input')) return;   // está corrigiendo una cantidad: se repinta cuando termine
+  const tipeado = {};
+  document.querySelectorAll('#op-table input.venta-input').forEach(i=>{ if(i.value && i.value!=='0') tipeado[i.id] = i.value; });
+  const foco = (a && a.id && a.closest && a.closest('#op-table')) ? a.id : null;
+  renderOpTable(); updateCierreBar();
+  Object.keys(tipeado).forEach(id=>{
+    const i = document.getElementById(id);
+    if(i && !i.disabled){ i.value = tipeado[id]; try{ i.dispatchEvent(new Event('input')); }catch(e){} }
+  });
+  if(foco){ const i = document.getElementById(foco); if(i && !i.disabled){ try{ i.focus(); }catch(e){} } }
+}
+
+// Cartel de estado: que se vea si lo cargado ya está en la base o todavía no
+function pintarEstadoSync(){
+  const el = document.getElementById('estado-sync');
+  if(!el) return;
+  const n = opsPendientes().length;
+  if(n && _fallasSeguidas>0){
+    el.className='es es-mal';
+    el.innerHTML = `<i class="ti ti-wifi-off" style="font-size:20px"></i><span><strong>SIN CONEXIÓN — ${n===1?'hay 1 cambio que todavía no se informó':'hay '+n+' cambios que todavía no se informaron'}.</strong><br>${n===1?'Quedó anotado':'Quedaron anotados'} en esta computadora y ${n===1?'sube solo':'suben solos'} cuando vuelva internet. No borres los datos del navegador.${_soloMemoria?' <strong>No cierres esta ventana.</strong>':''}<br><span style="font-size:11px;opacity:.85">Detalle: ${escTxt(_ultimoError)}</span></span>`;
+    el.style.display='flex';
+  } else if(n){
+    el.className='es es-guardando'; el.innerHTML='<i class="ti ti-refresh"></i> Guardando…'; el.style.display='flex';
+  } else if(_fallasSeguidas>=2 && currentUser){
+    el.className='es es-aviso'; el.innerHTML='<i class="ti ti-wifi-off"></i> Sin conexión con la base: lo que ves puede estar desactualizado'; el.style.display='flex';
+  } else if(_ultimaSubida && currentUser){
+    el.className='es es-ok'; el.innerHTML='<i class="ti ti-cloud-check"></i> Guardado · '+_ultimaSubida; el.style.display='flex';
+  } else { el.className='es'; el.style.display='none'; el.innerHTML=''; }
+}
+
 const LS={
-  sales:()=>JSON.parse(localStorage.getItem('nv4_sales')||'{}'),
-  saveSales:(s)=>{
-    localStorage.setItem('nv4_sales',JSON.stringify(s));
-    fbSave('sales',s);
-  },
-  cierres:()=>JSON.parse(localStorage.getItem('nv4_cierres')||'{}'),
-  saveCierres:(c)=>{
-    localStorage.setItem('nv4_cierres',JSON.stringify(c));
-    fbSave('cierres',c);
-  },
-  passes:()=>JSON.parse(localStorage.getItem('nv4_passes')||'{}'),
-  savePasses:(p)=>{
-    localStorage.setItem('nv4_passes',JSON.stringify(p));
-    fbSave('passes',p);
-  },
+  sales:()=>_vista.sales,        // solo para LEER: los cambios van por encolar() o por el panel
+  cierres:()=>_vista.cierres,
+  passes:()=>{ const p = leerLocal('nv4_passes', {}); return esMapa(p) ? p : {}; },
 };
 
 
@@ -453,10 +795,20 @@ function planillaNum(diffDays, ti){
   return p0+turnosDia0+(diffDays-1)*3+ti;
 }
 
+// La hora sale del servidor de la base cuando el reloj de la computadora está mal puesto
+// (más de un minuto y medio de diferencia). Así un reloj corrido no cambia de planilla.
+const DESFASE_TOLERADO_MS = 90*1000;
+function desfaseAplicado(){ return (_desfaseMedido && Math.abs(_desfaseReloj) > DESFASE_TOLERADO_MS) ? _desfaseReloj : 0; }
+function ahoraReal(){ return Date.now() + desfaseAplicado(); }
+function hhmmAR(ms){
+  const d=new Date(ms); const ar=new Date(d.getTime()+d.getTimezoneOffset()*60000-3*3600000);
+  return String(ar.getHours()).padStart(2,'0')+':'+String(ar.getMinutes()).padStart(2,'0');
+}
+
 // Fecha actual en Argentina
 function ahoraAR(){
   // Usar offset fijo UTC-3 para Argentina (no usa DST)
-  const now=new Date();
+  const now=new Date(ahoraReal());
   const utc=now.getTime()+now.getTimezoneOffset()*60000;
   const ar=new Date(utc-3*3600000); // UTC-3
   const y=ar.getFullYear();
@@ -525,7 +877,25 @@ function turnoEfectivo(){
   return t;
 }
 
-const T=turnoEfectivo(); // calculado UNA vez al cargar
+let T=turnoEfectivo(); // la planilla en la que se trabaja
+// Mientras hay un empleado adentro, T no cambia: sigue en SU planilla aunque pase la hora.
+// Se vuelve a calcular al ingresar y en la pantalla de ingreso (antes quedaba fija desde
+// que se abrió la página: si nadie la recargaba, el que entraba cargaba en la planilla anterior).
+function recalcularTurno(){
+  if(currentUser && currentUser.role!=='admin') return T;
+  T=turnoEfectivo();
+  return T;
+}
+// El panel del administrador puede quedar abierto todo el día: su planilla "actual" se pone al día sola.
+function refrescarTurnoAdmin(){
+  const antes=T.num;
+  T=turnoEfectivo();
+  if(T.num===antes) return;
+  const b=document.getElementById('adm-badge-turno'); if(b){ b.textContent='Turno '+T.nombre; b.className='badge badge-'+T.nombre; }
+  const f=document.getElementById('adm-fecha'); if(f) f.textContent=T.fecha;
+  const p=document.getElementById('adm-planilla'); if(p) p.textContent='Planilla '+pStr(T.num);
+  if(admSection==='resumen') renderAdmContent();
+}
 
 function pStr(n){return n?'#'+String(n).padStart(5,'0'):'—';}
 function fkDisplay(fk){const[y,m,d]=fk.split('-');return`${parseInt(d)}/${parseInt(m)}/${y}`;}
@@ -544,16 +914,10 @@ function planillasDia(fk){
 // VENTAS Y CIERRES
 // ═══════════════════════════════════════════════════
 function addSale(cat,id,qty){
-  const s=LS.sales(),k=`T${T.num}`;
-  if(!s[k])s[k]={};if(!s[k][cat])s[k][cat]={};
-  s[k][cat][id]=(s[k][cat][id]||0)+qty;
-  LS.saveSales(s); // sube a Firebase automáticamente via saveSales
+  encolar({doc:'sales', tipo:'sumar', k:`T${T.num}`, cat, id, qty});
 }
 function setSale(cat,id,qty){
-  const s=LS.sales(),k=`T${T.num}`;
-  if(!s[k])s[k]={};if(!s[k][cat])s[k][cat]={};
-  if(qty>0)s[k][cat][id]=qty;else delete s[k][cat][id];
-  LS.saveSales(s);
+  encolar({doc:'sales', tipo:'poner', k:`T${T.num}`, cat, id, qty});
 }
 function getSaleTurno(cat,id){return(LS.sales()[`T${T.num}`]?.[cat]?.[id])||0;}
 function getSalesDia(cat,id,fk){
@@ -575,9 +939,11 @@ function getPlanillaCorte(){
   // Franco puede ajustar este corte tras un reabastecimiento con el botón "Reiniciar stock"
   return parseInt(localStorage.getItem('nv4_planilla_corte')||String(P0));
 }
-function setPlanillaCorte(num){
-  localStorage.setItem('nv4_planilla_corte', String(num));
-  fbSave('planillaCorte', {num});
+// Guarda en la base desde qué planilla se cuenta el stock. Devuelve {ok} / {ok:false,error}.
+async function setPlanillaCorte(num){
+  const r = await fbGuardar('planillaCorte', {num});
+  if(r.ok){ try{ localStorage.setItem('nv4_planilla_corte', String(num)); }catch(e){} }
+  return r;
 }
 
 function getSalesTotal(cat,id){
@@ -676,102 +1042,248 @@ async function loadAllSheets(){
 // LOGIN
 // ═══════════════════════════════════════════════════
 let currentUser=null;
+let ESPERA_INGRESO_MS = 8000;     // cuánto se espera a la base al ingresar antes de seguir con lo que hay acá
+let ESPERA_CIERRE_MS = 12000;     // cuánto se espera la confirmación de un cierre antes de avisar que quedó pendiente
 
-document.addEventListener('DOMContentLoaded',()=>{
-  const sel=document.getElementById('sel-user');
-  USERS.forEach(u=>{
-    const o=document.createElement('option');
-    o.value=u.id;
-    o.textContent=u.name+(u.role==='admin'?' (Admin)':'');
-    sel.appendChild(o);
-  });
-  cargarUsuariosExtra(); // suma los usuarios agregados desde el panel
-  // Mostrar info de turno actual
+function pintarLoginInfo(){
+  const el=document.getElementById('login-info');
+  if(!el) return;
   const ar=ahoraAR();
-  document.getElementById('login-info').innerHTML=
+  let aviso='';
+  if(desfaseAplicado()){
+    aviso=`<div class="alert alert-warning" style="margin-top:10px;text-align:left"><i class="ti ti-clock"></i><span>El reloj de esta computadora está mal: marca las <strong>${hhmmAR(Date.now())}</strong> y son las <strong>${ar.hhmm}</strong>. La plataforma usa la hora real, pero conviene corregirlo.</span></div>`;
+  }
+  el.innerHTML=
     `<strong style="font-size:15px;color:#1a1a1a">${ar.hhmm} hs</strong><br>`+
     `Turno <strong>${T.nombre}</strong> · ${T.fecha}<br>`+
-    `Planilla <strong>${pStr(T.num)}</strong>`;
+    `Planilla <strong>${pStr(T.num)}</strong>${aviso}`+
+    `<div style="font-size:11px;color:#b6bcc6;margin-top:8px">versión ${APP_VERSION}</div>`;
+}
+
+document.addEventListener('DOMContentLoaded',()=>{
+  // El desplegable arranca con los usuarios del código + los agregados que esta computadora
+  // ya conocía; después se pone al día con la base.
+  const local=leerLocal('nv4_usuariosExtra', []);
+  aplicarUsuarios(Array.isArray(local)?local:[]);
+  cargarUsuariosExtra();
+  pintarLoginInfo();
+  pintarEstadoSync();
+  if(opsPendientes().length) sincronizar();   // lo que quedó sin subir de la vez anterior
 });
+
+// ═══════════════════════════════════════════════════
+// ACTUALIZACIÓN AUTOMÁTICA
+// Una pestaña abierta sigue con la versión con la que se abrió, aunque después se haya
+// publicado un arreglo. Cada 5 minutos se mira si hay una más nueva: en la pantalla de
+// ingreso se actualiza sola; si hay alguien trabajando, avisa y se actualiza cuando sale.
+// ═══════════════════════════════════════════════════
+let _versionNueva = null;
+function compararVersion(a, b){
+  const A=String(a).split(/\D+/).filter(x=>x!=='').map(Number), B=String(b).split(/\D+/).filter(x=>x!=='').map(Number);
+  for(let i=0;i<Math.max(A.length,B.length);i++){ const d=(A[i]||0)-(B[i]||0); if(d) return d<0?-1:1; }
+  return 0;
+}
+async function versionPublicada(){
+  try{
+    // 'no-cache' = preguntarle siempre al servidor si cambió: si no cambió contesta "sin cambios"
+    // y no se vuelve a bajar la página entera (eso son unos pocos bytes cada 5 minutos).
+    const r = await fetch(location.pathname, {cache:'no-cache'});
+    if(!r.ok) return null;
+    const t = await r.text();
+    const m = t.match(/const APP_VERSION\s*=\s*'([0-9.]+)'/);
+    return m ? m[1] : null;
+  }catch(e){ return null; }
+}
+function recargarPagina(url){ if(url) location.replace(url); else location.reload(); }
+// Solo lo que se perdería al recargar: lo anotado en el navegador sobrevive a una recarga
+function hayGuardadosPendientes(){ return _opsMem.length>0; }
+async function buscarActualizacion(puedeRecargar){
+  const v = await versionPublicada();
+  if(!v || compararVersion(v, APP_VERSION) <= 0) return false;
+  _versionNueva = v;
+  if(puedeRecargar && !currentUser && !hayGuardadosPendientes()){
+    // Una sola recarga automática por versión: si después de recargar la pantalla sigue
+    // vieja (caché intermedio), no entra en un ciclo; queda el aviso para hacerlo a mano.
+    let yaProbado = null;
+    try{ yaProbado = sessionStorage.getItem('nstock_recarga'); }catch(e){}
+    if(yaProbado !== v){
+      try{ sessionStorage.setItem('nstock_recarga', v); }catch(e){}
+      recargarPagina(location.pathname + '?v=' + encodeURIComponent(v));
+      return true;
+    }
+  }
+  pintarAvisoVersion();
+  return true;
+}
+function pintarAvisoVersion(){
+  const el = document.getElementById('aviso-version');
+  if(!el) return;
+  if(!_versionNueva){ el.innerHTML=''; return; }
+  el.innerHTML = `<div style="background:#0C447C;color:#fff;padding:9px 14px;font-size:13px;display:flex;gap:10px;align-items:center;justify-content:center;flex-wrap:wrap">
+    <span><i class="ti ti-download"></i> Hay una versión nueva de la plataforma.${currentUser?' Se actualiza sola cuando salgas.':''}</span>
+    <button class="btn btn-sm" style="background:#fff" onclick="actualizarAhora()">Actualizar ahora</button></div>`;
+}
+function actualizarAhora(){
+  if(hayGuardadosPendientes()){ toast('Hay cambios que todavía no se guardaron: esperá a que vuelva la conexión','error'); return; }
+  recargarPagina(location.pathname + '?v=' + encodeURIComponent(_versionNueva || Date.now()));
+}
+
+// Cada 5 segundos. La base se consulta solo si hay alguien mirando (antes se leían cuatro
+// documentos cada 3 segundos, estuviera o no la pantalla a la vista).
+let _ticks = 0;
+function tick(){
+  _ticks++;
+  try{
+    const enLogin = document.getElementById('screen-login').classList.contains('active');
+    if(_ticks % 6 === 0){                                   // cada 30 segundos
+      if(enLogin){ recalcularTurno(); pintarLoginInfo(); }
+      else if(currentUser && currentUser.role==='admin') refrescarTurnoAdmin();
+    }
+    if(_ticks % 60 === 0) buscarActualizacion(enLogin && !document.getElementById('inp-pass').value);   // cada 5 minutos
+    if(opsPendientes().length){                             // lo pendiente se reintenta siempre, haya o no alguien adentro
+      if(_fallasSeguidas<=3 || _ticks % 6 === 0) sincronizar();
+      return;
+    }
+    if(!currentUser || document.hidden) return;
+    if(_ticks % 2 === 0) sincronizar();                     // cada 10 segundos
+    if(_ticks % 12 === 6) traerLoLento();                   // cada minuto
+  }catch(e){ console.warn('tick:', e); }
+}
+setInterval(tick, 5000);
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden && currentUser){ sincronizar(); } });
+// Si hay cambios que solo están en la memoria de esta ventana, el navegador pregunta antes de cerrarla
+window.addEventListener('beforeunload', (e)=>{ if(hayGuardadosPendientes()){ e.preventDefault(); e.returnValue=''; return ''; } });
 
 function toggleMostrarPass(){
   const inp=document.getElementById('inp-pass');
   const chk=document.getElementById('chk-show-pass');
   if(inp&&chk) inp.type = chk.checked ? 'text' : 'password';
 }
+let _entrando = false;
 async function doLogin(){
+  if(_entrando) return;
   const uid=document.getElementById('sel-user').value;
   const pass=document.getElementById('inp-pass').value;
+  const msg=document.getElementById('login-msg');
   if(!uid||!pass){
-    document.getElementById('login-msg').innerHTML='<div class="alert alert-danger"><i class="ti ti-alert-circle"></i> Completá todos los campos.</div>';
+    msg.innerHTML='<div class="alert alert-danger"><i class="ti ti-alert-circle"></i> Completá todos los campos.</div>';
     return;
   }
-  document.getElementById('login-msg').innerHTML='<div class="alert alert-info"><i class="ti ti-refresh"></i> Verificando...</div>';
+  _entrando = true;
+  try{
+    msg.innerHTML='<div class="alert alert-info"><i class="ti ti-refresh"></i> Verificando...</div>';
 
-  // Leer siempre de Firebase primero (fuente de verdad)
-  const [fbPasses, fbBloqueados, fbCierres] = await Promise.all([
-    fbLoad('passes'),
-    fbLoad('bloqueados'),
-    fbLoad('cierres')
-  ]);
-  if(fbPasses) localStorage.setItem('nv4_passes', JSON.stringify(fbPasses));
-  if(fbBloqueados) localStorage.setItem('nv4_bloqueados', JSON.stringify(fbBloqueados));
-  if(fbCierres) localStorage.setItem('nv4_cierres', JSON.stringify(fbCierres));
+    // La base es la fuente de verdad. Si no responde, se sigue con la última copia que
+    // quedó en esta computadora (el ingreso nunca depende de que haya internet), pero lo
+    // que no se pudo leer NO se toma como vacío ni se pisa nada.
+    const [rp, rb, rc] = await Promise.all([fbLeer('passes'), fbLeer('bloqueados'), fbLeer('cierres')]);
+    if(rp.ok) guardarLocal('nv4_passes', (rp.existe && esMapa(rp.datos)) ? rp.datos : {});
+    if(rb.ok) guardarLocal('nv4_bloqueados', (rb.existe && esMapa(rb.datos)) ? rb.datos : {});
+    if(rc.ok) adoptarRemoto('cierres', rc.existe ? rc.datos : {}, rc.version);
+    const sinBase = !rp.ok || !rb.ok || !rc.ok;
 
-  const passes = fbPasses || JSON.parse(localStorage.getItem('nv4_passes')||'{}');
-  const bloqueados = fbBloqueados || JSON.parse(localStorage.getItem('nv4_bloqueados')||'{}');
+    const passes = LS.passes();
+    const bloqueados = getBloqueados();
 
-  const user = USERS.find(u=>u.id===uid && (passes[u.id]||u.pass)===pass);
-  if(!user){
-    document.getElementById('login-msg').innerHTML='<div class="alert alert-danger"><i class="ti ti-alert-circle"></i> Usuario o contraseña incorrectos.</div>';
-    return;
-  }
-  if(bloqueados[uid]){
-    document.getElementById('login-msg').innerHTML='<div class="alert alert-danger" style="font-size:15px;font-weight:700;justify-content:center;padding:1rem"><i class="ti ti-ban"></i> NO AUTORIZADO</div>';
-    return;
-  }
+    const user = USERS.find(u=>u.id===uid && (passes[u.id]||u.pass)===pass);
+    if(!user){
+      msg.innerHTML=`<div class="alert alert-danger"><i class="ti ti-alert-circle"></i> Usuario o contraseña incorrectos.${rp.ok?'':' (No hay conexión con la base: se comparó con la última contraseña que conoce esta computadora.)'}</div>`;
+      return;
+    }
+    if(bloqueados[uid]){
+      msg.innerHTML='<div class="alert alert-danger" style="font-size:15px;font-weight:700;justify-content:center;padding:1rem"><i class="ti ti-ban"></i> NO AUTORIZADO</div>';
+      return;
+    }
 
-  // Verificar turno consecutivo (solo jefes de turno, no refuerzos ni admin)
-  if(user.role !== 'admin' && !user.refuerzo){
-    const cierresData = fbCierres || LS.cierres();
-    const turnoAnterior = T.num - 1;
-    if(turnoAnterior >= P0){
-      const cierreAnterior = cierresData[`T${turnoAnterior}`];
-      if(cierreAnterior && cierreAnterior.user === user.name){
-        document.getElementById('login-msg').innerHTML=`<div class="alert alert-danger">
-          <i class="ti ti-clock"></i> <strong>${user.name}</strong>, ya trabajaste el turno anterior (Planilla ${pStr(turnoAnterior)}).
-          No podés hacer dos turnos consecutivos. Esperá al siguiente turno.
-        </div>`;
-        return;
+    // La planilla que toca se calcula ahora, con la hora real y los cierres al día
+    recalcularTurno();
+
+    // Verificar turno consecutivo (solo jefes de turno, no refuerzos ni admin)
+    if(user.role !== 'admin' && !user.refuerzo){
+      const turnoAnterior = T.num - 1;
+      if(turnoAnterior >= P0){
+        const cierreAnterior = LS.cierres()[`T${turnoAnterior}`];
+        if(cierreAnterior && cierreAnterior.user === user.name){
+          msg.innerHTML=`<div class="alert alert-danger">
+            <i class="ti ti-clock"></i> <strong>${user.name}</strong>, ya trabajaste el turno anterior (Planilla ${pStr(turnoAnterior)}).
+            No podés hacer dos turnos consecutivos. Esperá al siguiente turno.
+          </div>`;
+          return;
+        }
       }
     }
-  }
 
-  currentUser=user;
-  document.getElementById('login-msg').innerHTML='<div class="alert alert-info"><i class="ti ti-refresh"></i> Sincronizando datos...</div>';
-  document.getElementById('inp-pass').value='';
+    currentUser=user;
+    msg.innerHTML='<div class="alert alert-info"><i class="ti ti-refresh"></i> Sincronizando datos...</div>';
+    document.getElementById('inp-pass').value='';
 
-  // Inicializar documentos en Firebase si es la primera vez
-  await fbInit();
-  // Sincronizar el resto de los datos
-  await syncFromFirebase();
-  document.getElementById('login-msg').innerHTML='';
-  showScreen(user.role==='admin'?'admin':'operador');
-  if(!sheetsLoaded) loadAllSheets();
-  marcarTurnoActivo(user);
-  subscribeRealtime();
-  if(user.role !== 'admin') startHeartbeat(user);
+    // Trae ventas, cierres y lo demás. Si la base tarda, se entra con lo que hay acá y sigue por detrás.
+    await Promise.race([Promise.all([sincronizar(), traerLoLento()]), new Promise(r=>setTimeout(r, ESPERA_INGRESO_MS))]);
+    msg.innerHTML='';
+    showScreen(user.role==='admin'?'admin':'operador');
+    if(!sheetsLoaded) loadAllSheets();
+    if(user.role !== 'admin'){ marcarTurnoActivo(user); startHeartbeat(user); }
+    pintarEstadoSync();
+    if(sinBase) toast('Sin conexión con la base: entraste con los datos guardados en esta computadora','error');
+    else respaldoDiario();     // la copia de seguridad del día, por detrás
+  } finally { _entrando = false; }
 }
 function logout(){
   stopHeartbeat();
-  marcarTurnoInactivo();
+  const u=currentUser;
+  if(u && u.role!=='admin') marcarTurnoInactivo(u, T.num);
   currentUser=null;
   showScreen('login');
+  recalcularTurno(); pintarLoginInfo(); pintarEstadoSync(); pintarAvisoVersion();
   // Resetear el "mostrar contraseña"
   const chk=document.getElementById('chk-show-pass');
   const inp=document.getElementById('inp-pass');
   if(chk) chk.checked=false;
   if(inp) inp.type='password';
+  buscarActualizacion(true);
+}
+
+// Quién tiene abierto cada turno. Es informativo (lo ve el administrador en el Resumen):
+// si no se puede anotar, no pasa nada.
+async function marcarTurnoActivo(user){
+  const k=`T${T.num}`;
+  try{
+    const r = await fbActualizar('turnosActivos', (a)=>{
+      a = esMapa(a) ? a : {};
+      const ahora = ahoraReal();
+      // Limpiar sesiones viejas (más de 2 horas sin dar señal)
+      Object.keys(a).forEach(x=>{ if(!esMapa(a[x]) || ahora - (Number(a[x].desde)||0) > 2*3600*1000) delete a[x]; });
+      a[k] = {user:user.name, cargo:user.cargo||'', desde:ahora};
+      return a;
+    });
+    if(r.ok) window._turnosActivos = r.datos;
+  }catch(e){ console.warn('marcarTurnoActivo:', e); }
+}
+async function marcarTurnoInactivo(user, num){
+  const k=`T${num}`;
+  try{
+    const r = await fbActualizar('turnosActivos', (a)=>{
+      if(!esMapa(a) || !esMapa(a[k]) || (user && a[k].user!==user.name)) return fbCancelar({});
+      delete a[k]; return a;
+    });
+    if(r.ok) window._turnosActivos = r.datos;
+  }catch(e){}
+}
+// Señal de vida: una vez por minuto mientras el empleado tiene la planilla abierta
+let _heartbeatInterval = null;
+function startHeartbeat(user){
+  stopHeartbeat();
+  _heartbeatInterval = setInterval(()=>{ marcarTurnoActivo(user); }, 60000);
+}
+function stopHeartbeat(){
+  if(_heartbeatInterval){ clearInterval(_heartbeatInterval); _heartbeatInterval = null; }
+}
+// Después de cerrar el turno: vuelve a la pantalla de ingreso con la página recién cargada
+async function salirAlInicio(){
+  stopHeartbeat();
+  const u=currentUser, num=T.num;
+  try{ if(u && u.role!=='admin') await Promise.race([marcarTurnoInactivo(u, num), new Promise(r=>setTimeout(r, 1500))]); }catch(e){}
+  recargarPagina();
 }
 
 function showScreen(name){
@@ -1013,7 +1525,7 @@ function confirmarCierre(){
     </div>
     <p style="font-size:12px;color:#9ca3af;margin-bottom:1rem">Revisá que esté todo bien. Una vez cerrado no podés agregar más ventas.</p>`;
 
-  showModal(body,[{txt:'Cancelar',cls:'',fn:'closeModal()'},{txt:'Confirmar cierre',cls:'btn-green',fn:`ejecutarCierre(${u},${m})`}]);
+  showModal(body,[{txt:'Cancelar',cls:'',fn:'closeModal()'},{txt:'Confirmar cierre',cls:'btn-green',fn:`ejecutarCierre()`}]);
 }
 function puedeHacerTurno(){
   if(currentUser.refuerzo)return{ok:true};
@@ -1023,22 +1535,42 @@ function puedeHacerTurno(){
     return{ok:false,msg:`No podés hacer dos turnos consecutivos. Cerraste la planilla <strong>${pStr(prev)}</strong>. Este turno lo debe cerrar otro empleado.`};
   return{ok:true};
 }
-function ejecutarCierre(u,m){
-  const c=LS.cierres();
-  c[`T${T.num}`]={user:currentUser.name,hora:ahoraAR().hhmm,fecha:T.fecha,fk:T.fk,ti:T.ti,planilla:T.num,nombre:T.nombre,totalU:u,totalM:m};
-  LS.saveCierres(c);
-  closeModal();
-  // Mostrar mensaje, cerrar sesión y recargar para recalcular T
-  document.getElementById('modal').innerHTML=`<div class="modal-overlay">
-    <div class="modal">
-      <div style="font-size:48px;margin-bottom:.5rem">✅</div>
-      <h2>Turno cerrado</h2>
-      <p style="margin-bottom:1.5rem">Planilla <strong>${pStr(T.num)}</strong> informada correctamente.<br>Debe iniciar sesión quien sigue en su turno.</p>
-      <button class="btn btn-primary btn-block" onclick="stopHeartbeat();marcarTurnoInactivo();setTimeout(()=>location.reload(),300)">
-        <i class="ti ti-login"></i> Ir al inicio de sesión
-      </button>
-    </div>
-  </div>`;
+let _cerrandoTurno = false;
+async function ejecutarCierre(){
+  if(_cerrandoTurno) return;
+  const k=`T${T.num}`;
+  if(isCerrado(T.num)){ closeModal(); toast('Este turno ya está cerrado','error'); renderOpTable(); updateCierreBar(); return; }
+  _cerrandoTurno = true;
+  try{
+    // Los totales se calculan en este momento, con todo lo que haya cargado
+    const {u,m}=turnoTotals();
+    const op = encolar({doc:'cierres', tipo:'cerrar', k,
+      datos:{user:currentUser.name,hora:ahoraAR().hhmm,fecha:T.fecha,fk:T.fk,ti:T.ti,planilla:T.num,nombre:T.nombre,totalU:u,totalM:m}});
+    document.getElementById('modal').innerHTML=`<div class="modal-overlay"><div class="modal" style="max-width:340px">
+      <p style="margin:0;font-size:14px;color:#374151"><i class="ti ti-refresh"></i> Informando el cierre…<br><span style="font-size:12px;color:#6b7280">No cierres esta ventana.</span></p></div></div>`;
+    // Se espera a que la base confirme (las ventas pendientes suben antes que el cierre)
+    await Promise.race([(async()=>{ for(let i=0;i<4 && !(await sincronizar());i++) await dormir(1500); })(), new Promise(r=>setTimeout(r, ESPERA_CIERRE_MS))]);
+    const pendiente = opsPendientes().length>0;
+    const c = LS.cierres()[k];
+    const boton = `<button class="btn btn-primary btn-block" onclick="salirAlInicio()"><i class="ti ti-login"></i> Ir al inicio de sesión</button>`;
+    let cuerpo;
+    if(!pendiente && c && c.idCierre===op.uid){
+      cuerpo = `<div style="font-size:48px;margin-bottom:.5rem">✅</div>
+        <h2>Turno cerrado</h2>
+        <p style="margin-bottom:1.5rem">Planilla <strong>${pStr(T.num)}</strong> informada correctamente.<br>Debe iniciar sesión quien sigue en su turno.</p>`;
+    } else if(!pendiente && c){
+      cuerpo = `<div style="font-size:48px;margin-bottom:.5rem">ℹ️</div>
+        <h2>Esta planilla ya estaba cerrada</h2>
+        <p style="margin-bottom:1.5rem">La planilla <strong>${pStr(T.num)}</strong> ya figuraba cerrada por <strong>${escTxt(c.user||'otra persona')}</strong>${c.hora?' a las '+escTxt(c.hora):''}, desde otra pantalla. Las ventas que cargaste quedaron registradas.</p>`;
+    } else {
+      cuerpo = `<div style="font-size:48px;margin-bottom:.5rem">⚠️</div>
+        <h2 style="color:#A32D2D">Turno cerrado, pero todavía SIN informar</h2>
+        <p style="margin-bottom:1.5rem;text-align:left">No hay conexión con la base. El cierre de la planilla <strong>${pStr(T.num)}</strong> y las ventas quedaron anotados <strong>en esta computadora</strong> y se informan solos apenas vuelva internet.<br><br>
+        <strong>No borres los datos del navegador</strong> y avisale a Franco. Mientras tanto se puede seguir trabajando.</p>`;
+    }
+    document.getElementById('modal').innerHTML=`<div class="modal-overlay"><div class="modal">${cuerpo}${boton}</div></div>`;
+    renderOpTable(); updateCierreBar();
+  } finally { _cerrandoTurno = false; }
 }
 
 // ═══════════════════════════════════════════════════
@@ -1049,9 +1581,7 @@ let admSection='resumen',admCat=0,admFk=null,admDetailKey=null,admEditKey=null;
 function initAdm(){
   admFk=T.fk;
   // Cargar turnosActivos de Firebase inmediatamente
-  fbLoad('turnosActivos').then(a=>{ 
-    if(a){ window._turnosActivos=a; renderAdmContent(); }
-  });
+  traerLoLento();
   document.getElementById('adm-badge-turno').textContent='Turno '+T.nombre;
   document.getElementById('adm-badge-turno').className='badge badge-'+T.nombre;
   document.getElementById('adm-fecha').textContent=T.fecha;
@@ -1064,6 +1594,14 @@ function showAdm(name,btn){
   document.querySelectorAll('#screen-admin .tab').forEach(t=>t.classList.remove('active'));
   if(btn)btn.classList.add('active');
   renderAdmContent();
+  if(name==='usuarios') refrescarUsuarios();   // contraseñas, bloqueos y usuarios agregados: siempre lo último de la base
+}
+async function refrescarUsuarios(){
+  const [rp, rb] = await Promise.all([fbLeer('passes'), fbLeer('bloqueados'), cargarUsuariosExtra()]);
+  if(rp.ok) guardarLocal('nv4_passes', (rp.existe && esMapa(rp.datos)) ? rp.datos : {});
+  if(rb.ok) guardarLocal('nv4_bloqueados', (rb.existe && esMapa(rb.datos)) ? rb.datos : {});
+  if(currentUser && currentUser.role==='admin' && admSection==='usuarios' && !document.getElementById('modal').innerHTML) renderAdmContent();
+  if(!rp.ok || !rb.ok) toast('Sin conexión con la base: se muestran los datos guardados en esta computadora','error');
 }
 function renderAdmContent(){
   const el=document.getElementById('adm-content');if(!el)return;
@@ -1115,7 +1653,7 @@ function renderResumen(){
     }
     let estado,estadoHtml,valorHtml;
     const turnoActivo = window._turnosActivos?.[p.k];
-    const ahoraMs = Date.now();
+    const ahoraMs = ahoraReal();
     // "Activo" solo si el heartbeat es RECIENTE (<3 min): alguien tiene la app abierta ahora mismo.
     const heartbeatReciente = turnoActivo && (ahoraMs - (turnoActivo.desde||0) < 3*60*1000);
     const activoEsOtro = heartbeatReciente && turnoActivo.user !== currentUser?.name;
@@ -1214,13 +1752,31 @@ function reabrirTurno(k,num){
     <p>La planilla <strong>${pStr(num)}</strong> volverá a estar abierta.</p>`,
     [{txt:'Cancelar',cls:'',fn:'closeModal()'},{txt:'Reabrir',cls:'btn-primary',fn:`confirmarReabrir('${k}')`}]);
 }
-function confirmarReabrir(k){const c=LS.cierres();delete c[k];LS.saveCierres(c);closeModal();toast('✓ Turno reabierto','success');renderAdmContent();}
+// Las operaciones del administrador se hacen contra la base en el momento: si no se pudo,
+// se avisa y no cambia nada. Parten siempre de leer lo que hay, nunca de la copia local.
+async function confirmarReabrir(k){
+  closeModal();
+  const r = await fbActualizar('cierres', (c)=>{ c = esMapa(c) ? c : {}; delete c[k]; return c; });
+  if(!r.ok){ toast('No se pudo reabrir el turno: '+r.error,'error'); return; }
+  adoptarRemoto('cierres', r.datos, r.version);
+  toast('✓ Turno reabierto','success'); renderAdmContent();
+}
 function borrarTurno(k,num){
   showModal(`<h2 style="color:#A32D2D"><i class="ti ti-trash"></i> ¿Borrar turno?</h2>
     <p>Se eliminarán <strong>todas las ventas</strong> de la planilla <strong>${pStr(num)}</strong>. No se puede deshacer.</p>`,
     [{txt:'Cancelar',cls:'',fn:'closeModal()'},{txt:'Borrar todo',cls:'btn-danger',fn:`confirmarBorrar('${k}')`}]);
 }
-function confirmarBorrar(k){const s=LS.sales();delete s[k];LS.saveSales(s);const c=LS.cierres();delete c[k];LS.saveCierres(c);closeModal();toast('Turno eliminado','error');renderAdmContent();}
+async function confirmarBorrar(k){
+  closeModal();
+  if(!(await baseAlDia())){ toast('No se pudo borrar: hay cambios de esta computadora sin subir (sin conexión)','error'); return; }
+  const rs = await fbActualizar('sales', (v)=>{ v = esMapa(v) ? v : {}; delete v[k]; return v; });
+  if(!rs.ok){ toast('No se pudo borrar el turno: '+rs.error,'error'); return; }
+  adoptarRemoto('sales', rs.datos, rs.version);
+  const rc = await fbActualizar('cierres', (c)=>{ c = esMapa(c) ? c : {}; delete c[k]; return c; });
+  if(!rc.ok){ toast('Se borraron las ventas pero NO el cierre ('+rc.error+'). Volvé a borrarlo.','error'); renderAdmContent(); return; }
+  adoptarRemoto('cierres', rc.datos, rc.version);
+  toast('Turno eliminado','error'); renderAdmContent();
+}
 
 function fkFromDate(d){
   return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
@@ -1628,24 +2184,41 @@ function renderEditTurno(k,v){
   return html;
 }
 
-function guardarEdicion(k){
-  const s=LS.sales();if(!s[k])s[k]={};
-  let totU=0,totM=0;
+async function guardarEdicion(k){
+  // Sin el catálogo cargado no hay casilleros: guardar así borraría las ventas del turno
+  if(!sheetsLoaded || !CATS.some(cat=>(products[cat]||[]).length)){ toast('No se pudo guardar: el catálogo de productos no está cargado. Recargalo desde la pestaña Sheets.','error'); return; }
+  const actual=LS.sales()[k]||{};
+  const nuevo={};
+  let totU=0,totM=0, hayCasilleros=false;
   for(const cat of CATS){
-    s[k][cat]={};
+    // Lo que no tiene casillero (un producto que ya no está en el catálogo) se conserva tal cual
+    nuevo[cat]=Object.assign({}, esMapa(actual[cat])?actual[cat]:{});
     for(const p of (products[cat]||[])){
       const inp=document.getElementById(`ed_${k}_${cat}_${p.id}`);
       if(!inp)continue;
+      hayCasilleros=true;
       const qty=parseInt(inp.value)||0;
-      if(qty>0){s[k][cat][p.id]=qty;totU+=qty;totM+=qty*p.precio;}
+      if(qty>0) nuevo[cat][p.id]=qty; else delete nuevo[cat][p.id];
+    }
+    for(const [pid,qty] of Object.entries(nuevo[cat])){
+      const p=(products[cat]||[]).find(x=>x.id===pid);
+      if(p){ totU+=qty; totM+=qty*p.precio; }
     }
   }
-  LS.saveSales(s);
-  const c=LS.cierres();
-  if(c[k]){c[k].totalU=totU;c[k].totalM=totM;c[k].editado=true;}
-  LS.saveCierres(c);
+  if(!hayCasilleros){ toast('No se pudo guardar: no hay nada para corregir en pantalla','error'); return; }
+  if(!(await baseAlDia())){ toast('No se pudo guardar: hay cambios de esta computadora sin subir (sin conexión)','error'); return; }
+  const rs = await fbActualizar('sales', (v)=>{ v = esMapa(v) ? v : {}; v[k]=nuevo; return v; });
+  if(!rs.ok){ toast('No se pudieron guardar las correcciones: '+rs.error,'error'); return; }
+  adoptarRemoto('sales', rs.datos, rs.version);
+  const rc = await fbActualizar('cierres', (c)=>{
+    c = esMapa(c) ? c : {};
+    if(esMapa(c[k])) c[k]=Object.assign({}, c[k], {totalU:totU, totalM:totM, editado:true});
+    return c;
+  });
+  if(rc.ok) adoptarRemoto('cierres', rc.datos, rc.version);
   admEditKey=null;
-  toast('✓ Correcciones guardadas','success');
+  if(rc.ok) toast('✓ Correcciones guardadas','success');
+  else toast('Las ventas se corrigieron, pero no se pudo actualizar el total del cierre ('+rc.error+'). Volvé a guardar.','error');
   renderAdmContent();
 }
 
@@ -1822,11 +2395,7 @@ function doCargaAdd(cat, pid, num){
   const inp = document.getElementById('cq_'+pid);
   const qty = parseInt(inp?.value)||0;
   if(qty<=0){ toast('Ingresá una cantidad mayor a 0','error'); return; }
-  const s = LS.sales(), k = `T${num}`;
-  if(!s[k]) s[k]={};
-  if(!s[k][cat]) s[k][cat]={};
-  s[k][cat][pid] = (s[k][cat][pid]||0) + qty;
-  LS.saveSales(s);
+  encolar({doc:'sales', tipo:'sumar', k:`T${num}`, cat, id:pid, qty});
   if(inp){ inp.value=0; }
   const p = (products[cat]||[]).find(x=>x.id===pid);
   toast(`✓ +${qty} × ${p?.nombre||pid}`,'success');
@@ -1850,19 +2419,35 @@ function cerrarTurnoPasado(num, fk, ti){
     [{txt:'Cancelar',cls:'',fn:'closeModal()'},{txt:'Confirmar',cls:'btn-green',fn:`ejecutarCierrePasado(${num},'${fk}',${ti},${totalU},${totalM})`}]);
 }
 
-async function ejecutarCierrePasado(num, fk, ti, totalU, totalM){
+async function ejecutarCierrePasado(num, fk, ti){
+  closeModal();
+  // Primero tienen que estar en la base las ventas que se cargaron para esa planilla
+  if(!(await baseAlDia())){ toast('No se pudo informar: las ventas cargadas todavía no subieron (sin conexión). Probá de nuevo en un momento.','error'); return; }
+  const k = `T${num}`;
+  const v = LS.sales()[k]||{};
+  let totalU=0, totalM=0;
+  for(const cat of CATS){
+    for(const [pid,qty] of Object.entries(v[cat]||{})){
+      const p = Object.values(products).flat().find(x=>x.id===pid);
+      if(p){ totalU+=qty; totalM+=qty*p.precio; }
+    }
+  }
   const ar = ahoraAR();
-  const c = LS.cierres();
-  c[`T${num}`] = {
-    user:'Franco', hora:ar.hhmm, fecha:fkDisplay(fk), fk, ti,
+  const datos = {
+    user:(currentUser&&currentUser.name)||'Franco', hora:ar.hhmm, fecha:fkDisplay(fk), fk, ti,
     planilla:num, nombre:TURNOS[ti], totalU, totalM, cargadoManualmente:true
   };
-  LS.saveCierres(c);
-  await fbSave('sales', LS.sales());
-  await fbSave('cierres', c);
-  closeModal();
+  let yaEstaba = null;
+  const r = await fbActualizar('cierres', (c)=>{
+    c = esMapa(c) ? c : {};
+    if(esMapa(c[k]) && JSON.stringify(c[k])!==JSON.stringify(datos)){ yaEstaba = c[k]; return c; }   // otra pantalla la cerró antes: no se pisa
+    yaEstaba = null; c[k] = datos; return c;
+  });
+  if(!r.ok){ toast('No se pudo informar la planilla: '+r.error,'error'); return; }
+  adoptarRemoto('cierres', r.datos, r.version);
   _cargaFk=null; _cargaTi=null;
-  toast('✓ Planilla '+pStr(num)+' cerrada e informada','success');
+  if(yaEstaba) toast('La planilla '+pStr(num)+' ya figuraba cerrada por '+(yaEstaba.user||'otra persona'),'error');
+  else toast('✓ Planilla '+pStr(num)+' cerrada e informada','success');
   admSection='turnos';
   document.querySelectorAll('#screen-admin .tab').forEach(t=>t.classList.remove('active'));
   renderAdmContent();
@@ -1906,22 +2491,32 @@ function renderStock(){
     </button>
   </div>
   <div class="card">
+    <div class="section-title"><i class="ti ti-download"></i> Copia de seguridad</div>
+    <p style="font-size:13px;color:#6b7280;margin-bottom:12px">
+      La plataforma guarda sola una copia por día de las ventas y los cierres (las de los últimos 7 días). Con este botón además te bajás todo a un archivo, para tenerlo fuera de la plataforma.
+    </p>
+    <button class="btn" onclick="descargarRespaldo()"><i class="ti ti-download"></i> Descargar respaldo</button>
+  </div>
+  <div class="card">
     <div class="section-title"><i class="ti ti-external-link"></i> Google Sheets</div>
     <a href="https://docs.google.com/spreadsheets/d/${SHEET_ID}/edit" target="_blank" class="btn"><i class="ti ti-table"></i> Abrir Google Sheets</a>
   </div>`;
 }
 
 function reiniciarStockDesdeAhora(){
+  refrescarTurnoAdmin();
+  const num=T.num;
   showModal(`<h2><i class="ti ti-refresh-dot"></i> ¿Reiniciar punto de partida del stock?</h2>
-    <p>El stock pasará a calcularse restando solo las ventas <strong>desde la planilla ${pStr(T.num)}</strong> (turno actual) en adelante.<br><br>
+    <p>El stock pasará a calcularse restando solo las ventas <strong>desde la planilla ${pStr(num)}</strong> (turno actual) en adelante.<br><br>
     Usá esto solo después de actualizar el stock inicial en el Google Sheets tras un reabastecimiento.</p>`,
-    [{txt:'Cancelar',cls:'',fn:'closeModal()'},{txt:'Reiniciar desde ahora',cls:'btn-primary',fn:`confirmarReinicioStock()`}]);
+    [{txt:'Cancelar',cls:'',fn:'closeModal()'},{txt:'Reiniciar desde ahora',cls:'btn-primary',fn:`confirmarReinicioStock(${num})`}]);
 }
-async function confirmarReinicioStock(){
-  setPlanillaCorte(T.num);
-  await loadAllSheets();
+async function confirmarReinicioStock(num){
   closeModal();
-  toast('✓ Stock reiniciado desde planilla '+pStr(T.num),'success');
+  const r = await setPlanillaCorte(num);
+  if(!r.ok){ toast('No se pudo reiniciar el stock: '+r.error,'error'); return; }
+  await loadAllSheets();
+  toast('✓ Stock reiniciado desde planilla '+pStr(num),'success');
   renderAdmContent();
 }
 
@@ -1948,20 +2543,15 @@ function resetPlanilla(){
   setTimeout(()=>location.reload(),1200);
 }
 
-function getBloqueados(){return JSON.parse(localStorage.getItem('nv4_bloqueados')||'{}')}
-function saveBloqueados(b){
-  localStorage.setItem('nv4_bloqueados',JSON.stringify(b));
-  fbSave('bloqueados',b);
-}
+function getBloqueados(){ const b = leerLocal('nv4_bloqueados', {}); return esMapa(b) ? b : {}; }
 
 async function toggleBloqueo(uid, nombre){
-  const b=getBloqueados();
-  const estaBloqueado=!!b[uid];
+  const estaBloqueado=!!getBloqueados()[uid];
   if(estaBloqueado){
     // Desbloquear directo
-    delete b[uid];
-    await fbSave('bloqueados', b);
-    localStorage.setItem('nv4_bloqueados', JSON.stringify(b));
+    const r = await fbActualizar('bloqueados', (b)=>{ b = esMapa(b) ? b : {}; delete b[uid]; return b; });
+    if(!r.ok){ toast('No se pudo desbloquear: '+r.error,'error'); return; }
+    guardarLocal('nv4_bloqueados', r.datos);
     toast(`✓ ${nombre} desbloqueado`,'success');
     renderAdmContent();
   } else {
@@ -1972,12 +2562,10 @@ async function toggleBloqueo(uid, nombre){
   }
 }
 async function confirmarBloqueo(uid, nombre){
-  const b=getBloqueados();
-  b[uid]=true;
-  // Firebase primero
-  await fbSave('bloqueados', b);
-  localStorage.setItem('nv4_bloqueados', JSON.stringify(b));
   closeModal();
+  const r = await fbActualizar('bloqueados', (b)=>{ b = esMapa(b) ? b : {}; b[uid]=true; return b; });
+  if(!r.ok){ toast('No se pudo bloquear: '+r.error,'error'); return; }
+  guardarLocal('nv4_bloqueados', r.datos);
   toast(`${nombre} bloqueado`,'error');
   renderAdmContent();
 }
@@ -2048,12 +2636,18 @@ async function guardarUsuarioNuevo(){
   if(pass.length<3){ msg.textContent='La contraseña debe tener al menos 3 caracteres'; return; }
   if(USERS.some(u=>u.id===id)){ msg.textContent=`Ya existe un usuario "${id}"`; return; }
   const nuevo={id,name:nombre,role:cargo==='Administrador'?'admin':'operador',cargo,pass,refuerzo:cargo==='Refuerzo'};
-  const extra=await fbLoad('usuariosExtra')||[];
-  if(extra.some(u=>u.id===id)){ msg.textContent=`Ya existe un usuario "${id}"`; return; }
-  extra.push(nuevo);
-  await fbSave('usuariosExtra',extra);
-  localStorage.setItem('nv4_usuariosExtra',JSON.stringify(extra));
-  aplicarUsuarios(extra);
+  let repetido=false;
+  const r = await fbActualizar('usuariosExtra', (extra)=>{
+    extra = Array.isArray(extra) ? extra.filter(u=>u && u.id) : [];
+    const ya = extra.find(u=>u.id===id);
+    repetido = !!ya && JSON.stringify(ya)!==JSON.stringify(nuevo);
+    if(ya) return extra;              // ya está (si es otro distinto, se avisa abajo)
+    extra.push(nuevo); return extra;
+  });
+  if(!r.ok){ msg.textContent='No se pudo guardar: '+r.error; return; }
+  if(repetido){ msg.textContent=`Ya existe un usuario "${id}"`; return; }
+  guardarLocal('nv4_usuariosExtra', r.datos);
+  aplicarUsuarios(r.datos);
   closeModal();
   toast(`✓ ${nombre} agregado — ya puede entrar en ambas plataformas`,'success');
   renderAdmContent();
@@ -2064,12 +2658,11 @@ function eliminarUsuarioExtra(uid,nombre){
     [{txt:'Cancelar',cls:'',fn:'closeModal()'},{txt:'Eliminar',cls:'btn-danger',fn:`confirmarEliminarUsuario('${uid}','${nombre}')`}]);
 }
 async function confirmarEliminarUsuario(uid,nombre){
-  let extra=await fbLoad('usuariosExtra')||[];
-  extra=extra.filter(u=>u.id!==uid);
-  await fbSave('usuariosExtra',extra);
-  localStorage.setItem('nv4_usuariosExtra',JSON.stringify(extra));
-  aplicarUsuarios(extra);
   closeModal();
+  const r = await fbActualizar('usuariosExtra', (extra)=> (Array.isArray(extra) ? extra : []).filter(u=>u && u.id && u.id!==uid));
+  if(!r.ok){ toast('No se pudo eliminar: '+r.error,'error'); return; }
+  guardarLocal('nv4_usuariosExtra', r.datos);
+  aplicarUsuarios(r.datos);
   toast(`${nombre} eliminado`,'error');
   renderAdmContent();
 }
@@ -2086,12 +2679,11 @@ function editarPass(uid,nombre){
 async function guardarPass(uid){
   const v=(document.getElementById('inp-new-pass')?.value||'').trim();
   if(v.length<3){toast('Mínimo 3 caracteres','error');return;}
-  const p=LS.passes();
-  p[uid]=v;
-  // Guardar en Firebase primero
-  await fbSave('passes', p);
-  // Luego localStorage
-  localStorage.setItem('nv4_passes', JSON.stringify(p));
+  // Se cambia SOLO esa contraseña sobre lo que hay en la base en este momento (antes se
+  // guardaba entera la copia de esta computadora: si estaba vieja, pisaba las demás).
+  const r = await fbActualizar('passes', (p)=>{ p = esMapa(p) ? p : {}; p[uid]=v; return p; });
+  if(!r.ok){ toast('No se pudo cambiar la contraseña: '+r.error,'error'); return; }
+  guardarLocal('nv4_passes', r.datos);
   closeModal();
   toast(`✓ Contraseña de ${USERS.find(u=>u.id===uid)?.name} actualizada en todos los dispositivos`,'success');
   renderAdmContent();
@@ -2108,6 +2700,7 @@ function showModal(body,btns){
   </div>`;
 }
 function closeModal(){document.getElementById('modal').innerHTML='';}
+function escTxt(t){ return String(t===null||t===undefined?'':t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 let toastT;
 function toast(msg,type=''){
   const el=document.getElementById('toast');
