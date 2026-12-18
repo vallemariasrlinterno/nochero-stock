@@ -476,16 +476,22 @@ function ahoraAR(){
 // Fecha de inicio como string fijo
 const FK_INICIO='2026-06-13';
 
+// Los turnos no cambian en la hora exacta: hay 15 minutos de gracia después del horario
+// formal (6/14/22), igual que en Combustibles Cierre. Así, el que cierra 10 minutos tarde
+// sigue viendo SU turno y no el del que entra. Cortes: 7:15 / 15:15 / 23:15.
 function turnoActual(){
   const ar=ahoraAR();
-  let ti=ar.hora>=7&&ar.hora<15?0:ar.hora>=15&&ar.hora<23?1:2;
-  let fk=ar.fk;
-  // Turno noche antes de las 6: pertenece al día anterior
-  if(ar.hora<7){
+  const m=ar.hora*60+ar.min;
+  let ti, fk=ar.fk;
+  if(m < 435){ ti=2; }          // antes de 7:15 -> noche (la de ayer, se ajusta abajo)
+  else if(m < 915){ ti=0; }     // hasta 15:15 -> mañana
+  else if(m < 1395){ ti=1; }    // hasta 23:15 -> tarde
+  else { ti=2; }                // desde 23:15 -> noche
+  // La noche que termina de madrugada pertenece al día anterior
+  if(m < 435){
     const d=new Date(fk+'T12:00:00');
     d.setDate(d.getDate()-1);
     fk=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
-    ti=2;
   }
   // Diff usando strings para evitar problemas de timezone en Date
   const diff=diffDiasFk(FK_INICIO, fk);
