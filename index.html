@@ -352,10 +352,14 @@ function subscribeRealtime(){
 // ═══════════════════════════════════════════════════
 const SHEET_ID = '1kRZBJo5l51FuVvEsLR8Z_hJV-X2AKHMsW-L-N0NzNBc';
 
-// Arranque: tarde del 13/06/2026 = Planilla 19186
+// Arranque: MAÑANA del 13/06/2026 = Planilla 19186, igual que la planilla de papel.
+// Antes acá decía que arrancaba a la tarde, y el número salía uno menos que el papel en
+// todas las fechas. Eso se venía tapando con un ajuste a mano (nv4_p0=19187) guardado en
+// cada navegador: si alguien limpiaba la caché, los números se corrían. Ahora el valor
+// correcto está en el código y no depende del navegador.
 // START_TI: índice del turno inicial (0=mañana,1=tarde,2=noche)
 const START_YEAR=2026, START_MONTH=5, START_DAY=13; // jun=5
-const START_TI=1; // tarde
+const START_TI=0; // mañana
 const P0=19186;   // primera planilla
 const TURNOS=['mañana','tarde','noche'];
 const CATS=['Lubricantes','Minimercado','Gas + Hielo'];
@@ -435,12 +439,17 @@ function diffDiasFk(fk1, fk2){
 
 // Número de planilla para un día (diff desde inicio) y turno (ti)
 function planillaNum(diffDays, ti){
-  const p0=parseInt(localStorage.getItem('nv4_p0')||String(P0));
+  // El 19187 era el ajuste a mano que compensaba el arranque mal puesto. Ya no hace
+  // falta: lo borramos para que la numeración salga del código y sea igual en todas
+  // las computadoras. Un valor distinto lo puso alguien a propósito, así que se respeta.
+  try{ if(localStorage.getItem('nv4_p0')==='19187') localStorage.removeItem('nv4_p0'); }catch(e){}
+  let p0=P0;
+  try{ const g=parseInt(localStorage.getItem('nv4_p0')); if(!isNaN(g)) p0=g; }catch(e){}
   if(diffDays===0){
     if(ti<START_TI) return null; // no existe
     return p0+(ti-START_TI);
   }
-  const turnosDia0=3-START_TI; // 2
+  const turnosDia0=3-START_TI;
   return p0+turnosDia0+(diffDays-1)*3+ti;
 }
 
