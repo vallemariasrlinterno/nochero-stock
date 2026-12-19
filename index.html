@@ -170,6 +170,21 @@ async function fbLeer(docName, base){
     await dormir(FB_ESPERAS[i]);
   }
 }
+// Pregunta SOLO de cuándo es la última modificación de un documento, sin bajar su contenido
+// (unos 250 bytes en vez del documento entero). Un solo intento: quien la usa, ante la duda,
+// hace la lectura completa de siempre.
+//   {ok:true, existe:true, version}   ·   {ok:true, existe:false, version:null}   ·   {ok:false}
+async function fbVersion(docName, base){
+  base = base || FB_BASE;
+  let r;
+  try{ r = await pedir(`${base}/${docName}?key=${FB_API_KEY}&mask.fieldPaths=updatedAt`, {cache:'no-store'}); }
+  catch(e){ return {ok:false}; }
+  const err = r.json && r.json.error;
+  if(r.status===404 && err && err.status==='NOT_FOUND') return {ok:true, existe:false, version:null};
+  if(!r.ok || !r.json || typeof r.json.name!=='string' || !r.json.updateTime) return {ok:false};
+  anotarHoraServidor(r.fecha);
+  return {ok:true, existe:true, version:r.json.updateTime};
+}
 
 // Una escritura. cond = {version:'…'} (solo si sigue en esa versión) · {noExiste:true} · null
 //   {ok:true, version, eco}        entró (eco = lo que quedó guardado, según la base)
@@ -409,7 +424,7 @@ const START_TI=0; // mañana
 const P0=19186;   // primera planilla
 const TURNOS=['mañana','tarde','noche'];
 const CATS=['Lubricantes','Minimercado','Gas + Hielo'];
-const APP_VERSION = '2026.12.18.1';
+const APP_VERSION = '2026.12.19.1';
 // Identifica a ESTA pantalla (esta pestaña, desde que se abrió) entre todas las que usan la plataforma
 const SESION = Math.random().toString(36).slice(2,10) + Date.now().toString(36).slice(-5);
 
@@ -489,6 +504,26 @@ const _remoto = {sales:{}, cierres:{}};      // último contenido conocido de la
 const _versionRemoto = {sales:0, cierres:0}; // de cuándo es ese contenido (para no retroceder)
 const _vista = {sales:{}, cierres:{}};       // lo que se muestra: base + pendiente
 const _vistaTxt = {sales:'{}', cierres:'{}'};
+// ── Capacidad ── La base admite hasta 1 MiB (1.048.576 bytes) por documento, y las ventas y los
+// cierres viven en un documento cada uno, que crece con cada turno. Falta mucho (años), pero cuando
+// alguno pase del 70% aparece un aviso en el panel del administrador, para ampliarlo con tiempo.
+const TOPE_DOCUMENTO = 1048576, AVISO_CAPACIDAD = 0.70;
+const _pesoRemoto = {sales:0, cierres:0};    // cuánto pesa cada documento, según lo último que se bajó
+function pesoUtf8(s){
+  let n = 0;
+  for(let i=0;i<s.length;i++){
+    const c = s.charCodeAt(i);
+    if(c<0x80) n++; else if(c<0x800) n+=2; else if(c>=0xD800 && c<=0xDBFF){ n+=4; i++; } else n+=3;
+  }
+  return n;
+}
+function medirRemoto(doc){ try{ _pesoRemoto[doc] = pesoUtf8(JSON.stringify(_remoto[doc]||{})); }catch(e){} }
+function avisoCapacidadHtml(){
+  const NOMBRE = {sales:'las ventas', cierres:'los cierres de turno'};
+  const l = DOCS_VIVOS.filter(d=> _pesoRemoto[d]/TOPE_DOCUMENTO >= AVISO_CAPACIDAD);
+  if(!l.length) return '';
+  return `<div class="alert alert-warning" id="aviso-capacidad"><i class="ti ti-alert-triangle"></i><span><strong>Capacidad de la base:</strong> ${l.map(d=>`${NOMBRE[d]} van por el <strong>${Math.floor(_pesoRemoto[d]/TOPE_DOCUMENTO*100)}%</strong> de lo que entra en un documento`).join(' y ')}. Todavía funciona todo, pero hay que ampliarlo antes de que llegue al 100%: avisale a Pablo.</span></div>`;
+}
 
 // Todas las operaciones que todavía no constan en la base, en el orden en que se hicieron
 function opsPendientes(doc){
@@ -580,6 +615,7 @@ function adoptarRemoto(doc, datos, version){
   if(us && us === _versionRemoto[doc]) return refrescarVista(doc);   // la base no cambió desde la última vez
   if(us) _versionRemoto[doc] = us;
   _remoto[doc] = esMapa(datos) ? datos : {};
+  medirRemoto(doc);
   guardarLocal('nv5_base_'+doc, _remoto[doc]);
   // Lo que la base ya tiene aplicado deja de estar pendiente
   opsPendientes(doc).forEach(op=>{ if(op.n <= marcaDe(_remoto[doc], op.ses)) quitarOp(op); });
@@ -590,6 +626,7 @@ function adoptarRemoto(doc, datos, version){
     let base = leerLocal('nv5_base_'+doc, null);
     if(!esMapa(base)) base = leerLocal('nv4_'+doc, {});     // primera vez con esta versión: la copia que dejó la anterior
     _remoto[doc] = esMapa(base) ? base : {};
+    medirRemoto(doc);
     refrescarVista(doc);
   });
 })();
@@ -630,8 +667,17 @@ function sincronizar(){
             r = await fbActualizar(doc, (m)=> aplicarOps(doc, m, opsPendientes(doc), true));
             if(r.ok){ if(adoptarRemoto(doc, r.datos, r.version)) cambio = true; _ultimaSubida = ahoraAR().hhmm; }
           } else {
-            r = await fbLeer(doc);
-            if(r.ok && adoptarRemoto(doc, r.existe ? r.datos : {}, r.version)) cambio = true;
+            // Sin nada para subir: primero se pregunta SOLO si el documento cambió. Si sigue en la
+            // versión que ya se tiene, no se baja (antes se bajaban los dos documentos enteros cada
+            // 10 segundos, y pesan más cada día). Ante cualquier duda, la lectura completa de siempre.
+            const v = _versionRemoto[doc] ? await fbVersion(doc) : null;
+            if(v && v.ok && v.existe && microsDe(v.version) === _versionRemoto[doc]){
+              r = {ok:true, sinCambios:true};
+              if(refrescarVista(doc)) cambio = true;
+            } else {
+              r = await fbLeer(doc);
+              if(r.ok && adoptarRemoto(doc, r.existe ? r.datos : {}, r.version)) cambio = true;
+            }
           }
           if(!r.ok){ todoBien = false; _ultimoError = r.error || 'sin detalle'; }
         }
@@ -787,12 +833,7 @@ function planillaNum(diffDays, ti){
   try{ if(localStorage.getItem('nv4_p0')==='19187') localStorage.removeItem('nv4_p0'); }catch(e){}
   let p0=P0;
   try{ const g=parseInt(localStorage.getItem('nv4_p0')); if(!isNaN(g)) p0=g; }catch(e){}
-  if(diffDays===0){
-    if(ti<START_TI) return null; // no existe
-    return p0+(ti-START_TI);
-  }
-  const turnosDia0=3-START_TI;
-  return p0+turnosDia0+(diffDays-1)*3+ti;
+  return planillaNumCustom(diffDays, ti, p0);
 }
 
 // La hora sale del servidor de la base cuando el reloj de la computadora está mal puesto
@@ -831,6 +872,46 @@ const FK_INICIO='2026-06-13';
 // Los turnos no cambian en la hora exacta: hay 15 minutos de gracia después del horario
 // formal (6/14/22), igual que en Combustibles Cierre. Así, el que cierra 10 minutos tarde
 // sigue viendo SU turno y no el del que entra. Cortes: 7:15 / 15:15 / 23:15.
+// ═══ Noches sin actividad ═══
+// El 24 y el 31 de diciembre, de 22 a 6, la estación queda con guardia policial y no trabaja
+// nadie. Ese turno NO EXISTE: no tiene planilla y no lleva número (definido por Pablo el
+// 19/12/2026: "el 24 a las 14 es previo al 25 a las 6"). En el papel, la mañana del 25 lleva el
+// número siguiente al de la tarde del 24. Para la plataforma:
+//   · la numeración saltea ese turno (24/12/2026 tarde = 19769 → 25/12 mañana = 19770);
+//   · después de la tarde sigue la mañana, y nadie cae en una planilla "de la noche" (antes, el
+//     que abría el 25 a las 6 quedaba cargando en la planilla de la noche del 24).
+// Si un año se trabajara alguna de esas noches, hay que sacarla de esta lista ANTES de esa fecha
+// (cambia la numeración de ahí en adelante). Combustibles Cierre tiene la misma lista: van juntas.
+const NOCHES_SIN_ACTIVIDAD = ['12-24', '12-31'];        // mes-día del turno NOCHE que no se trabaja (todos los años)
+function esSinActividad(fk, ti){ return ti===2 && NOCHES_SIN_ACTIVIDAD.indexOf(String(fk||'').slice(5)) >= 0; }
+// Cuántas noches sin actividad hubo desde el arranque hasta el día ANTERIOR a fk (las que ya no gastaron número)
+function nochesSinActividadAntes(fk){
+  let n=0;
+  const y0=Number(FK_INICIO.slice(0,4)), y1=Number(String(fk).slice(0,4));
+  for(let y=y0;y<=y1;y++) NOCHES_SIN_ACTIVIDAD.forEach(md=>{ const g=y+'-'+md; if(g>=FK_INICIO && g<fk) n++; });
+  return n;
+}
+// La planilla del turno INMEDIATAMENTE anterior en el tiempo; null si ese turno no existe (una
+// noche sin actividad, o antes del arranque). Entre la tarde del 24 y la mañana del 25 hay 8 horas
+// con la estación cerrada: no son dos turnos seguidos.
+function planillaTurnoPrevio(t){
+  let fk=t.fk, ti=t.ti;
+  if(ti===0){ fk=fkMasDias(fk,-1); ti=2; } else ti--;
+  if(esSinActividad(fk, ti)) return null;
+  const d=diffDiasFk(FK_INICIO, fk);
+  return d<0 ? null : planillaNum(d, ti);
+}
+function fkMasDias(fk, n){
+  const d=new Date(fk+'T12:00:00'); d.setDate(d.getDate()+n);
+  return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+}
+// Si AHORA es una noche sin actividad (de las 22 de ese día a las 7:15 del siguiente), su fecha; si no, null
+function nocheSinActividadAhora(){
+  const ar=ahoraAR();
+  const m=ar.hora*60+ar.min;
+  const fk = (m>=1320) ? ar.fk : (m<435 ? fkMasDias(ar.fk,-1) : null);
+  return (fk && esSinActividad(fk, 2)) ? fk : null;
+}
 function turnoActual(){
   const ar=ahoraAR();
   const m=ar.hora*60+ar.min;
@@ -840,11 +921,9 @@ function turnoActual(){
   else if(m < 1395){ ti=1; }    // hasta 23:15 -> tarde
   else { ti=2; }                // desde 23:15 -> noche
   // La noche que termina de madrugada pertenece al día anterior
-  if(m < 435){
-    const d=new Date(fk+'T12:00:00');
-    d.setDate(d.getDate()-1);
-    fk=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
-  }
+  if(m < 435) fk=fkMasDias(fk,-1);
+  // Noche sin actividad: lo que sigue a la tarde es la mañana del día siguiente
+  if(esSinActividad(fk, ti)){ fk=fkMasDias(fk,1); ti=0; }
   // Diff usando strings para evitar problemas de timezone en Date
   const diff=diffDiasFk(FK_INICIO, fk);
   const num=planillaNum(diff,ti);
@@ -859,15 +938,17 @@ function turnoEfectivo(){
   let intentos = 0;
   while(t.num && isCerrado(t.num) && intentos < 6){
     intentos++;
-    const nextTi = (t.ti + 1) % 3;
+    let nextTi = (t.ti + 1) % 3;
     let nextDiff = t.diff;
     let nextFk = t.fk;
     if(nextTi === 0){
       // Pasamos de noche a mañana del día siguiente
-      const d = new Date(t.fk + 'T12:00:00');
-      d.setDate(d.getDate() + 1);
-      nextFk = d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+      nextFk = fkMasDias(t.fk, 1);
       nextDiff = t.diff + 1;
+    }
+    if(esSinActividad(nextFk, nextTi)){
+      // La noche que sigue no se trabaja: después de la tarde viene la mañana del día siguiente
+      nextFk = fkMasDias(nextFk, 1); nextDiff = nextDiff + 1; nextTi = 0;
     }
     const nextNum = planillaNum(nextDiff, nextTi);
     if(!nextNum) break;
@@ -906,7 +987,8 @@ function planillasDia(fk){
   return TURNOS.map((_,ti)=>({
     ti, nombre:TURNOS[ti],
     num:planillaNum(diff,ti), // null si no existe
-    k:planillaNum(diff,ti)?`T${planillaNum(diff,ti)}`:null
+    k:planillaNum(diff,ti)?`T${planillaNum(diff,ti)}`:null,
+    sinActividad:esSinActividad(fk,ti)
   }));
 }
 
@@ -1052,6 +1134,9 @@ function pintarLoginInfo(){
   let aviso='';
   if(desfaseAplicado()){
     aviso=`<div class="alert alert-warning" style="margin-top:10px;text-align:left"><i class="ti ti-clock"></i><span>El reloj de esta computadora está mal: marca las <strong>${hhmmAR(Date.now())}</strong> y son las <strong>${ar.hhmm}</strong>. La plataforma usa la hora real, pero conviene corregirlo.</span></div>`;
+  }
+  if(nocheSinActividadAhora() && (ar.hora>=22 || ar.hora<6)){
+    aviso+=`<div class="alert alert-info" style="margin-top:10px;text-align:left"><i class="ti ti-moon"></i><span>Esta noche no hay turno (guardia policial). La próxima planilla es la de la mañana.</span></div>`;
   }
   el.innerHTML=
     `<strong style="font-size:15px;color:#1a1a1a">${ar.hhmm} hs</strong><br>`+
@@ -1200,8 +1285,8 @@ async function doLogin(){
 
     // Verificar turno consecutivo (solo jefes de turno, no refuerzos ni admin)
     if(user.role !== 'admin' && !user.refuerzo){
-      const turnoAnterior = T.num - 1;
-      if(turnoAnterior >= P0){
+      const turnoAnterior = planillaTurnoPrevio(T);      // null si antes hubo una noche sin actividad
+      if(turnoAnterior!=null && turnoAnterior >= P0){
         const cierreAnterior = LS.cierres()[`T${turnoAnterior}`];
         if(cierreAnterior && cierreAnterior.user === user.name){
           msg.innerHTML=`<div class="alert alert-danger">
@@ -1529,7 +1614,7 @@ function confirmarCierre(){
 }
 function puedeHacerTurno(){
   if(currentUser.refuerzo)return{ok:true};
-  const prev=T.num-1;if(prev<P0)return{ok:true};
+  const prev=planillaTurnoPrevio(T);if(prev==null||prev<P0)return{ok:true};
   const c=LS.cierres()[`T${prev}`];
   if(c&&c.user===currentUser.name)
     return{ok:false,msg:`No podés hacer dos turnos consecutivos. Cerraste la planilla <strong>${pStr(prev)}</strong>. Este turno lo debe cerrar otro empleado.`};
@@ -1612,6 +1697,7 @@ function renderAdmContent(){
     else if(admSection==='stock')el.innerHTML=renderStock();
     else el.innerHTML=renderUsuarios();
   }catch(e){el.innerHTML=`<div class="alert alert-danger">Error: ${e.message}</div>`;}
+  try{ const av = avisoCapacidadHtml(); if(av) el.insertAdjacentHTML('afterbegin', av); }catch(e){}
 }
 
 function renderResumen(){
@@ -1636,6 +1722,11 @@ function renderResumen(){
   // Turno cards
   const planes=planillasDia(fk);
   const turnoCards=planes.map(p=>{
+    if(p.sinActividad) return `<div class="turno-card">
+      <div style="display:flex;align-items:center;justify-content:center;gap:5px;flex-wrap:wrap;margin-bottom:4px"><span class="badge badge-${p.nombre}">${p.nombre}</span>
+        <span style="font-size:10px;color:#6b7280;font-weight:600;background:#f3f4f6;padding:2px 7px;border-radius:999px"><i class="ti ti-moon" style="font-size:9px"></i> sin actividad</span></div>
+      <div style="font-size:12px;color:#6b7280;margin:4px 0">guardia policial: esa noche no se trabaja y no lleva planilla</div>
+    </div>`;
     if(p.num===null) return `<div class="turno-card" style="opacity:.35">
       <div style="margin-bottom:5px"><span class="badge badge-${p.nombre}">${p.nombre}</span></div>
       <div style="font-size:12px;color:#9ca3af">no aplica</div>
@@ -2292,7 +2383,7 @@ function renderCargaTurno(){
 
   // Calcular número de planilla
   const num = planillaNumPasado(_cargaFk, _cargaTi);
-  if(!num) return `<div class="card"><div class="alert alert-danger">Este turno no existe en el sistema (${TURNOS[_cargaTi]} del ${fkDisplay(_cargaFk)} es anterior al inicio).</div>
+  if(!num) return `<div class="card"><div class="alert alert-danger">${esSinActividad(_cargaFk,_cargaTi) ? `La noche del ${fkDisplay(_cargaFk)} no se trabaja (guardia policial): no lleva planilla.` : `Este turno no existe en el sistema (${TURNOS[_cargaTi]} del ${fkDisplay(_cargaFk)} es anterior al inicio).`}</div>
     <button class="btn" onclick="_cargaFk=null;_cargaTi=null;renderAdmContent()"><i class="ti ti-arrow-left"></i> Volver</button></div>`;
 
   if(isCerrado(num)){
@@ -2365,7 +2456,7 @@ function actualizarPreviewCarga(){
   if(!el) return;
   const planillaActualReal = turnoActual().num;
   if(!num){
-    el.innerHTML=`<span style="color:#A32D2D"><i class="ti ti-alert-circle"></i> Este turno no existe en el sistema</span>`;
+    el.innerHTML=`<span style="color:#A32D2D"><i class="ti ti-alert-circle"></i> ${esSinActividad(fk,ti) ? 'Esa noche no se trabaja (guardia policial): no lleva planilla' : 'Este turno no existe en el sistema'}</span>`;
   } else if(num >= planillaActualReal){
     el.innerHTML=`<span style="color:#A32D2D"><i class="ti ti-clock"></i> Planilla ${pStr(num)} todavía no finalizó — no se puede cargar aún</span>`;
   } else if(isCerrado(num)){
@@ -2380,7 +2471,7 @@ function seleccionarCargaTurno(){
   const ti = parseInt(document.getElementById('carga-turno')?.value);
   if(!fecha){ toast('Seleccioná una fecha','error'); return; }
   const num = planillaNumPasado(fecha, ti);
-  if(!num){ toast('Este turno no existe en el sistema','error'); return; }
+  if(!num){ toast(esSinActividad(fecha,ti) ? 'Esa noche no se trabaja (guardia policial): no lleva planilla' : 'Este turno no existe en el sistema','error'); return; }
   // Solo turnos que YA finalizaron (planilla menor a la actual según el reloj)
   const planillaActualReal = turnoActual().num;
   if(num >= planillaActualReal){ toast('Ese turno todavía no finalizó. Solo podés cargar turnos ya terminados.','error'); return; }
@@ -2520,9 +2611,14 @@ async function confirmarReinicioStock(num){
   renderAdmContent();
 }
 
+// El número que le toca a un día y turno, contando desde p0 (el de la mañana del 13/06/2026).
+// Una noche sin actividad no lleva número, y las anteriores no lo gastaron: el papel sigue de corrido.
 function planillaNumCustom(diffDays,ti,p0){
+  if(diffDays<0) return null;
   if(diffDays===0){if(ti<START_TI)return null;return p0+(ti-START_TI);}
-  return p0+(3-START_TI)+(diffDays-1)*3+ti;
+  const fk=fkMasDias(FK_INICIO, diffDays);
+  if(esSinActividad(fk, ti)) return null;
+  return p0+(3-START_TI)+(diffDays-1)*3+ti - nochesSinActividadAntes(fk);
 }
 
 function ajustarPlanilla(){
