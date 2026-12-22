@@ -106,34 +106,187 @@ const FB_BASE = `https://firestore.googleapis.com/v1/projects/${FB_PROJECT}/data
 let FB_TIMEOUT_MS = 20000;            // un pedido que no responde se corta a los 20 segundos
 let FB_ESPERAS = [500, 1500];         // pausas antes de reintentar un pedido que falló por la red
 let _precondicionesSirven = true;     // si la base no aceptara escrituras condicionales, se comprueba a mano
-let _desfaseReloj = 0;                // hora real (la del servidor) menos la de esta computadora, en ms
-let _desfaseMedido = false;
+let _desfaseReloj = 0;                // hora real (la del servidor) menos la de esta computadora, en ms: la última medición CONFIRMADA
+let _desfaseMedido = false;           // ya hay una medición confirmada
 
 function dormir(ms){ return new Promise(r=>setTimeout(r, ms)); }
 function msgError(e){ return String((e && e.message) || e || 'error'); }
 
-// Cada respuesta de la base trae la hora del servidor. Con eso la plataforma sabe la hora
-// real aunque el reloj de la computadora esté mal puesto (ver ahoraAR).
-function anotarHoraServidor(fecha){
+// ═══════════════════════════════════════════════════
+// LA HORA REAL
+// Cada respuesta de la base trae la hora del servidor. Con eso la plataforma sabe la hora real
+// aunque el reloj de la computadora esté mal puesto (ver ahoraAR). Pero a una respuesta sola no
+// se le puede creer: el 21/12/2026 la pantalla de ingreso mostró la hora cuatro horas atrasada,
+// con el cartel de "el reloj de esta computadora está mal", en una PC que tenía la hora bien
+// (fue en Combustibles Cierre, pero el mecanismo era el mismo acá).
+// (Si el navegador o la computadora quedan detenidos con un pedido en camino, la respuesta se
+// procesa mucho después de haber salido del servidor y su hora ya es vieja.) Por eso:
+//   1. Una medición vale solo si se sabe cuánto tardó la respuesta y fue poco: se compara la hora
+//      del servidor con el punto medio entre el momento en que salió el pedido y el momento en
+//      que llegó la respuesta. Una respuesta que se procesó tarde se descarta.
+//   2. Para empezar a corregir la hora, cambiar la corrección o dejar de corregir hacen falta DOS
+//      mediciones seguidas que digan lo mismo. La segunda se hace a propósito, con un pedido que
+//      ningún navegador ni intermediario puede tener guardado (su dirección no se repite nunca).
+//   3. Si el reloj de la computadora da un salto (alguien lo corrige, o la PC vuelve de estar
+//      suspendida), la plataforma se da cuenta en el momento y vuelve a medir.
+//   4. Antes de decidir algo que depende de la hora (qué planilla abrir, a qué hora se cerró) se
+//      espera a que no quede ninguna medición en duda (ver horaVerificada).
+// ═══════════════════════════════════════════════════
+const HORA_VIAJE_MAX_MS = 8000;       // una respuesta que tardó más que esto no sirve para medir la hora
+const HORA_ACUERDO_MS = 10000;        // dos mediciones "dicen lo mismo" si difieren en menos que esto
+const HORA_SALTO_MS = 2500;           // el reloj de la PC "dio un salto" si se apartó más que esto del cronómetro interno
+const HORA_DOC = 'cierres';           // a qué documento se le pregunta la hora (solo su marca de modificación: unos 250 bytes)
+const HORA_DIAG_LOCAL = 'vm_hora_diag_sn';
+let HORA_ESPERA_MS = 6000;            // cuánto se espera, como mucho, a que una medición en duda se resuelva antes de seguir
+let _horaCandidata = null;            // {off, t1, m1}: una medición que cambiaría la hora en uso y espera confirmación
+let _horaAncla = null;                // (reloj de la PC − cronómetro interno) la última vez que la hora se midió bien
+let _horaVerificando = null;          // la verificación en marcha (una promesa) o null
+let _horaMediciones = 0;              // cuántas mediciones válidas hubo desde que se abrió la página
+let _horaUltima = null;               // la última medición válida: {t, off, ida}
+let _horaDiag = [];                   // lo último que pasó con la hora, para poder revisarlo (ver detalleHora)
+try{ const g = JSON.parse(localStorage.getItem(HORA_DIAG_LOCAL)||'[]'); if(Array.isArray(g)) _horaDiag = g.slice(-40); }catch(e){}
+
+// El cronómetro interno del navegador: avanza parejo aunque alguien cambie el reloj de la computadora
+function relojMono(){
+  try{ const p = performance.now(); return (typeof p==='number' && isFinite(p)) ? p : NaN; }catch(e){ return NaN; }
+}
+function horaDiag(tipo, det){
+  try{
+    _horaDiag.push(Object.assign({t:Date.now(), tipo}, det||{}));
+    // Como mucho 12 avisos de cada clase y 40 en total: uno que se repite mucho (el salto del reloj
+    // cada vez que un teléfono despierta, por ejemplo) no tapa a los demás.
+    const deEsta = _horaDiag.filter(e=>e && e.tipo===tipo);
+    if(deEsta.length > 12) _horaDiag.splice(_horaDiag.indexOf(deEsta[0]), 1);
+    if(_horaDiag.length > 40) _horaDiag = _horaDiag.slice(-40);
+    localStorage.setItem(HORA_DIAG_LOCAL, JSON.stringify(_horaDiag));
+  }catch(e){}
+}
+// Una respuesta de la base: su hora (cabecera Date) y los tiempos del pedido ('viaje', los arma pedir).
+function anotarHoraServidor(fecha, viaje){
   if(!fecha) return;
   const t = Date.parse(fecha);
   if(!isFinite(t) || t < 1700000000000) return;   // fecha absurda: no se usa
-  _desfaseReloj = t - Date.now();
-  _desfaseMedido = true;
+  if(!viaje || !isFinite(viaje.t0) || !isFinite(viaje.t1)) return;      // sin los tiempos del pedido no se puede saber si es vieja
+  const ida = viaje.t1 - viaje.t0, idaMono = viaje.m1 - viaje.m0;
+  const off = t - (viaje.t0 + viaje.t1)/2;
+  if(!(ida >= 0 && ida <= HORA_VIAJE_MAX_MS) || (isFinite(idaMono) && !(idaMono >= -50 && idaMono <= HORA_VIAJE_MAX_MS))){
+    // Entre que salió el pedido y se procesó la respuesta pasó demasiado (o el reloj cambió en el
+    // medio): la hora que trae ya no dice nada sobre la hora de ahora.
+    horaDiag('descartada', {off:Math.round(off), ida:Math.round(ida), idaMono:isFinite(idaMono) ? Math.round(idaMono) : null});
+    return;
+  }
+  horaMuestra({off, ida, t0:viaje.t0, t1:viaje.t1, m0:viaje.m0, m1:viaje.m1});
+}
+// Una medición válida. Decide si confirma lo que ya se sabía, si queda en duda o si cambia la hora en uso.
+function horaMuestra(m){
+  const cerca = (a, b)=> Math.abs(a - b) <= HORA_ACUERDO_MS;
+  // El ancla se toma en el instante de la medición (cuando llegó la respuesta), no "ahora": si el reloj
+  // de la computadora cambió entre que llegó la respuesta y este momento, el salto se nota igual.
+  const anclar = ()=>{ _horaAncla = (isFinite(m.t1) && isFinite(m.m1)) ? (m.t1 - m.m1) : null; };
+  _horaMediciones++;
+  _horaUltima = {t:m.t1, off:m.off, ida:m.ida};
+  if(_desfaseMedido && cerca(m.off, _desfaseReloj)){
+    // Dice lo mismo que ya se sabía: si había una duda, queda desmentida
+    if(_horaCandidata) horaDiag('desmentida', {duda:Math.round(_horaCandidata.off), off:Math.round(m.off)});
+    _desfaseReloj = m.off; _horaCandidata = null; anclar();
+    return;
+  }
+  if(!_desfaseMedido && Math.abs(m.off) <= DESFASE_TOLERADO_MS){
+    // Primera medición, y el reloj de la computadora está bien: no hay nada que corregir
+    if(_horaCandidata) horaDiag('desmentida', {duda:Math.round(_horaCandidata.off), off:Math.round(m.off)});
+    _desfaseReloj = m.off; _desfaseMedido = true; _horaCandidata = null; anclar();
+    return;
+  }
+  // Esta medición cambiaría la hora que usa la plataforma. Se le cree recién cuando otra, de un
+  // pedido hecho DESPUÉS de recibir esta, dice lo mismo.
+  const c = _horaCandidata;
+  if(c && cerca(m.off, c.off)){
+    const posterior = (isFinite(m.m0) && isFinite(c.m1)) ? (m.m0 >= c.m1) : (m.t0 >= c.t1);
+    if(!posterior) return;             // salió junto con la que está en duda: no la confirma (la verificación ya está en marcha)
+    const antes = desfaseAplicado();
+    horaDiag('confirmada', {antes:Math.round(_desfaseMedido ? _desfaseReloj : 0), off:Math.round(m.off), ida:Math.round(m.ida)});
+    _desfaseReloj = m.off; _desfaseMedido = true; _horaCandidata = null; anclar();
+    if(desfaseAplicado() !== antes) alCambiarLaHora();
+    return;
+  }
+  horaDiag('duda', {vigente:_desfaseMedido ? Math.round(_desfaseReloj) : null, off:Math.round(m.off), ida:Math.round(m.ida)});
+  _horaCandidata = {off:m.off, t1:m.t1, m1:m.m1};
+  verificarHora();
+}
+// La pantalla que esté a la vista se pone al día cuando cambia la hora en uso
+function alCambiarLaHora(){
+  try{ if(typeof repintarLoQueDependeDeLaHora==='function') repintarLoQueDependeDeLaHora(); }catch(e){ console.warn('alCambiarLaHora:', e); }
 }
 
 // Hace un pedido y lee la respuesta entera, con tope de tiempo. Tira si la red falla.
 async function pedir(url, opciones){
   const ctl = (typeof AbortController!=='undefined') ? new AbortController() : null;
   const corte = ctl ? setTimeout(()=>{ try{ ctl.abort(); }catch(e){} }, FB_TIMEOUT_MS) : null;
+  const op = Object.assign({}, opciones||{}, ctl ? {signal:ctl.signal} : {});
+  // Ninguna lectura puede salir de lo que el navegador tenga guardado: ni datos viejos ni una hora vieja
+  if(!op.method || String(op.method).toUpperCase()==='GET') op.cache = 'no-store';
+  const viaje = {t0:Date.now(), m0:relojMono(), t1:NaN, m1:NaN};
   try{
-    const res = await fetch(url, Object.assign({}, opciones||{}, ctl ? {signal:ctl.signal} : {}));
+    const res = await fetch(url, op);
+    viaje.t1 = Date.now(); viaje.m1 = relojMono();            // apenas llega la respuesta, antes de leer el cuerpo
     let json = null;
     try{ json = await res.json(); }catch(e){ json = null; }   // una página HTML (portal, proxy) o un cuerpo cortado
     let fecha = null;
     try{ fecha = (res.headers && res.headers.get) ? res.headers.get('date') : null; }catch(e){}
-    return {status:res.status, ok:!!res.ok, json, fecha};
+    return {status:res.status, ok:!!res.ok, json, fecha, viaje};
   } finally { if(corte) clearTimeout(corte); }
+}
+// ¿La respuesta vino de la base? (y no de un portal de acceso a internet, un proxy o un error de red)
+function respuestaDeLaBase(r){
+  const err = r && r.json && r.json.error;
+  return !!r && ((r.ok && r.json && typeof r.json.name==='string') || (r.status===404 && !!err && err.status==='NOT_FOUND'));
+}
+// Le pregunta la hora a la base con un pedido liviano. El campo inventado de la máscara no cambia
+// lo que responde la base, pero hace que la dirección no se repita nunca: nadie puede contestarlo
+// con algo guardado. Devuelve true si la base respondió.
+async function medirHora(){
+  const unico = 'h' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  let r;
+  try{ r = await pedir(`${FB_BASE}/${HORA_DOC}?key=${FB_API_KEY}&mask.fieldPaths=updatedAt&mask.fieldPaths=${unico}`); }
+  catch(e){ return false; }
+  if(!respuestaDeLaBase(r)) return false;
+  anotarHoraServidor(r.fecha, r.viaje);
+  return true;
+}
+// Mide hasta que no quede ninguna medición en duda (como mucho tres pedidos). Nunca tira.
+function verificarHora(){
+  if(_horaVerificando) return _horaVerificando;
+  const p = (async()=>{
+    try{
+      for(let i=0;i<3;i++){
+        if(!(await medirHora())) break;     // sin conexión: se sigue con lo que ya se sabía
+        if(!_horaCandidata) break;          // la hora quedó confirmada (o la duda, desmentida)
+      }
+    }catch(e){ console.warn('verificarHora:', e); }
+  })();
+  _horaVerificando = p;
+  p.then(()=>{ if(_horaVerificando===p) _horaVerificando = null; });
+  return p;
+}
+// ¿El reloj de la computadora dio un salto desde la última medición buena? Si es así, se vuelve a medir ya.
+function vigilarReloj(){
+  if(_horaAncla===null) return false;
+  const x = relojMono();
+  if(!isFinite(x)) return false;
+  const salto = (Date.now() - x) - _horaAncla;
+  if(Math.abs(salto) <= HORA_SALTO_MS) return false;
+  _horaAncla = Date.now() - x;              // un solo aviso por salto
+  horaDiag('salto', {salto:Math.round(salto)});
+  verificarHora();
+  return true;
+}
+// Para usar antes de decidir algo que depende de la hora. Si hay una medición en duda (o el reloj
+// acaba de saltar), espera a que la verificación termine. Devuelve false si la duda sigue.
+async function horaVerificada(maxMs){
+  vigilarReloj();
+  if(!_horaCandidata && !_horaVerificando) return true;
+  await Promise.race([verificarHora(), new Promise(r=>setTimeout(r, maxMs||HORA_ESPERA_MS))]);
+  return !_horaCandidata;
 }
 
 // Lee un documento.
@@ -146,14 +299,14 @@ async function fbLeerUnaVez(docName, base){
   catch(e){ return {ok:false, transitorio:true, error:(e && e.name==='AbortError') ? 'la base tardó demasiado en responder' : 'no hay conexión con la base'}; }
   const err = r.json && r.json.error;
   if(r.status===404){
-    if(err && err.status==='NOT_FOUND'){ anotarHoraServidor(r.fecha); return {ok:true, existe:false, datos:null, version:null, texto:null}; }
+    if(err && err.status==='NOT_FOUND'){ anotarHoraServidor(r.fecha, r.viaje); return {ok:true, existe:false, datos:null, version:null, texto:null}; }
     return {ok:false, transitorio:true, error:'respuesta inesperada (no es de la base)'};
   }
   if(!r.ok) return {ok:false, transitorio:(r.status===408 || r.status===429 || r.status>=500), status:r.status,
                     error:(err && err.message) ? String(err.message) : ('la base respondió HTTP '+r.status)};
   if(!r.json || typeof r.json!=='object' || typeof r.json.name!=='string')
     return {ok:false, transitorio:true, error:'respuesta inesperada (no es de la base)'};
-  anotarHoraServidor(r.fecha);
+  anotarHoraServidor(r.fecha, r.viaje);
   const val = r.json.fields && r.json.fields.data && r.json.fields.data.stringValue;
   let datos = null;
   if(typeof val==='string' && val!==''){
@@ -180,9 +333,9 @@ async function fbVersion(docName, base){
   try{ r = await pedir(`${base}/${docName}?key=${FB_API_KEY}&mask.fieldPaths=updatedAt`, {cache:'no-store'}); }
   catch(e){ return {ok:false}; }
   const err = r.json && r.json.error;
-  if(r.status===404 && err && err.status==='NOT_FOUND') return {ok:true, existe:false, version:null};
+  if(r.status===404 && err && err.status==='NOT_FOUND'){ anotarHoraServidor(r.fecha, r.viaje); return {ok:true, existe:false, version:null}; }
   if(!r.ok || !r.json || typeof r.json.name!=='string' || !r.json.updateTime) return {ok:false};
-  anotarHoraServidor(r.fecha);
+  anotarHoraServidor(r.fecha, r.viaje);
   return {ok:true, existe:true, version:r.json.updateTime};
 }
 
@@ -201,7 +354,7 @@ async function fbEscribirUnaVez(docName, texto, base, cond){
   catch(e){ return {ok:false, incierto:true, error:(e && e.name==='AbortError') ? 'la base tardó demasiado en responder' : 'no hay conexión con la base'}; }
   if(r.ok){
     if(!r.json || typeof r.json.name!=='string') return {ok:false, incierto:true, error:'respuesta inesperada (no es de la base)'};
-    anotarHoraServidor(r.fecha);
+    anotarHoraServidor(r.fecha, r.viaje);
     const eco = r.json.fields && r.json.fields.data && r.json.fields.data.stringValue;
     return {ok:true, version:r.json.updateTime||null, eco:(typeof eco==='string' ? eco : null)};
   }
@@ -424,7 +577,7 @@ const START_TI=0; // mañana
 const P0=19186;   // primera planilla
 const TURNOS=['mañana','tarde','noche'];
 const CATS=['Lubricantes','Minimercado','Gas + Hielo'];
-const APP_VERSION = '2026.12.20.1';
+const APP_VERSION = '2026.12.22.1';
 // Identifica a ESTA pantalla (esta pestaña, desde que se abrió) entre todas las que usan la plataforma
 const SESION = Math.random().toString(36).slice(2,10) + Date.now().toString(36).slice(-5);
 
@@ -874,7 +1027,7 @@ function planillaNum(diffDays, ti){
 // (más de un minuto y medio de diferencia). Así un reloj corrido no cambia de planilla.
 const DESFASE_TOLERADO_MS = 90*1000;
 function desfaseAplicado(){ return (_desfaseMedido && Math.abs(_desfaseReloj) > DESFASE_TOLERADO_MS) ? _desfaseReloj : 0; }
-function ahoraReal(){ return Date.now() + desfaseAplicado(); }
+function ahoraReal(){ vigilarReloj(); return Date.now() + desfaseAplicado(); }
 function hhmmAR(ms){
   const d=new Date(ms); const ar=new Date(d.getTime()+d.getTimezoneOffset()*60000-3*3600000);
   return String(ar.getHours()).padStart(2,'0')+':'+String(ar.getMinutes()).padStart(2,'0');
@@ -1280,11 +1433,97 @@ function pintarLoginInfo(){
   if(nocheSinActividadAhora() && (ar.hora>=22 || ar.hora<6)){
     aviso+=`<div class="alert alert-info" style="margin-top:10px;text-align:left"><i class="ti ti-moon"></i><span>Esta noche no hay turno (guardia policial). La próxima planilla es la de la mañana.</span></div>`;
   }
-  el.innerHTML=
+  const html=
     `<strong style="font-size:15px;color:#1a1a1a">${ar.hhmm} hs</strong><br>`+
     `Turno <strong>${T.nombre}</strong> · ${T.fecha}<br>`+
     `Planilla <strong>${pStr(T.num)}</strong>${aviso}`+
-    `<div style="font-size:11px;color:#b6bcc6;margin-top:8px">versión ${APP_VERSION}</div>`;
+    `<div style="font-size:11px;color:#b6bcc6;margin-top:8px" onclick="detalleHora()">versión ${APP_VERSION}</div>`+
+    (_detalleHoraAbierto ? detalleHoraHtml() : '');
+  // Se repinta muy seguido: si no cambió nada, la página no se toca
+  if(el.__ultimo===html && el.innerHTML!=='') return;
+  el.__ultimo=html; el.innerHTML=html;
+}
+function enIngreso(){ const e=document.getElementById('screen-login'); return !!e && e.classList.contains('active'); }
+// Detalle técnico de la hora y la planilla (se abre y se cierra tocando el número de versión).
+// Queda anotado en esta computadora aunque se recargue la página: si alguna vez la hora o la
+// planilla que se muestran no coinciden con lo esperado, acá está qué midió la plataforma.
+let _detalleHoraAbierto = false;
+function detalleHora(){ _detalleHoraAbierto = !_detalleHoraAbierto; pintarLoginInfo(); }
+function detalleHoraHtml(){
+  try{
+    const hms = (ms)=>{ const d=new Date(ms); const ar=new Date(d.getTime()+d.getTimezoneOffset()*60000-3*3600000); return [ar.getHours(),ar.getMinutes(),ar.getSeconds()].map(x=>String(x).padStart(2,'0')).join(':'); };
+    const dia = (ms)=>{ const d=new Date(ms); const ar=new Date(d.getTime()+d.getTimezoneOffset()*60000-3*3600000); return ar.getDate()+'/'+(ar.getMonth()+1); };
+    const seg = (ms)=> (Number(ms)/1000).toLocaleString('es-AR',{maximumFractionDigits:1})+' s';
+    const lineas = [];
+    lineas.push('Hora de esta computadora: '+hms(Date.now()));
+    lineas.push(_desfaseMedido ? ('Hora de la base: '+hms(Date.now()+_desfaseReloj)+' (diferencia '+seg(_desfaseReloj)+(desfaseAplicado() ? ': se corrige)' : ': no hace falta corregir)')) : 'Hora de la base: todavía sin medir');
+    if(_horaUltima) lineas.push('Última medición: '+hms(_horaUltima.t)+' · la respuesta tardó '+Math.round(_horaUltima.ida)+' ms · '+_horaMediciones+' mediciones desde que se abrió');
+    if(_horaCandidata) lineas.push('Medición en duda: '+seg(_horaCandidata.off)+' (esperando confirmación)');
+    lineas.push('Planilla según el reloj: '+pStr(turnoActual().num)+' · la que toca: '+pStr(turnoEfectivo().num));
+    const nombres = {descartada:'medición descartada (respuesta vieja)', duda:'medición en duda', confirmada:'cambio de hora confirmado', desmentida:'duda desmentida', salto:'el reloj de la computadora dio un salto'};
+    _horaDiag.slice(-8).reverse().forEach(e=>{
+      const det = [];
+      if(typeof e.off==='number') det.push('diferencia '+seg(e.off));
+      if(typeof e.ida==='number') det.push('tardó '+seg(e.ida));
+      if(typeof e.salto==='number') det.push('salto de '+seg(e.salto));
+      lineas.push(dia(e.t)+' '+hms(e.t)+' · '+(nombres[e.tipo]||e.tipo)+(det.length ? ' ('+det.join(', ')+')' : ''));
+    });
+    return `<div id="detalle-hora" style="font-size:11px;color:#6b7280;text-align:left;margin-top:8px;border-top:1px solid #e5e7eb;padding-top:8px;line-height:1.5">${lineas.map(escTxt).join('<br>')}</div>`;
+  }catch(e){ return ''; }
+}
+// Cuando cambia la hora en uso (se confirmó que el reloj de la PC está mal, o que ya está bien)
+function repintarLoQueDependeDeLaHora(){
+  if(enIngreso()){ recalcularTurno(); pintarLoginInfo(); }
+  else if(currentUser && currentUser.role==='admin') refrescarTurnoAdmin();
+}
+// La hora de la pantalla de ingreso cambia justo cuando cambia el minuto, como el reloj de la computadora
+let _relojMinuto = null;
+function programarMinuto(){
+  try{
+    clearTimeout(_relojMinuto);
+    const falta = 60000 - (((ahoraReal() % 60000) + 60000) % 60000);
+    _relojMinuto = setTimeout(()=>{ try{ if(enIngreso()){ recalcularTurno(); pintarLoginInfo(); } }catch(e){} programarMinuto(); }, Math.max(250, falta + 40));
+  }catch(e){}
+}
+// La pantalla de ingreso se pone al día sola. Un pedido liviano (la marca de modificación de los
+// cierres, unos 250 bytes) sirve para dos cosas: confirma la hora y dice si alguien cerró una
+// planilla desde otra pantalla; recién en ese caso se bajan los cierres.
+let _poniendoAlDia = null, _ultimaPuestaAlDia = null;
+function ponerAlDiaIngreso(){
+  if(_poniendoAlDia) return _poniendoAlDia;
+  const x = relojMono();
+  _ultimaPuestaAlDia = isFinite(x) ? x : Date.now();
+  const p = (async()=>{
+    try{
+      const v = await fbVersion('cierres');
+      if(!v.ok) return false;
+      if(v.existe && microsDe(v.version) !== _versionRemoto['cierres']){
+        const r = await fbLeer('cierres');
+        if(!r.ok) return false;
+        adoptarRemoto('cierres', r.existe ? r.datos : {}, r.version);
+      }
+      if(enIngreso()){ recalcularTurno(); pintarLoginInfo(); }
+      return true;
+    }catch(e){ console.warn('ponerAlDiaIngreso:', e); return false; }
+  })();
+  _poniendoAlDia = p;
+  p.then(()=>{ if(_poniendoAlDia===p) _poniendoAlDia = null; });
+  return p;
+}
+// Alguien vuelve a mirar la pantalla (cambia de pestaña, vuelve de otra ventana, la computadora
+// despierta, vuelve internet): se repinta en el momento y, si es la de ingreso, se pone al día.
+function alVolverAMirar(){
+  try{
+    if(document.hidden) return;
+    repintarLoQueDependeDeLaHora();
+    programarMinuto();
+    vigilarReloj();
+    if(currentUser){ sincronizar(); return; }
+    if(!enIngreso()) return;
+    const x = relojMono(), ahora = isFinite(x) ? x : Date.now();
+    if(_ultimaPuestaAlDia!==null && ahora >= _ultimaPuestaAlDia && ahora - _ultimaPuestaAlDia < 15000) return;   // no más de una consulta cada 15 segundos
+    ponerAlDiaIngreso();
+  }catch(e){ console.warn('alVolverAMirar:', e); }
 }
 
 document.addEventListener('DOMContentLoaded',()=>{
@@ -1292,11 +1531,15 @@ document.addEventListener('DOMContentLoaded',()=>{
   // ya conocía; después se pone al día con la base.
   const local=leerLocal('nv4_usuariosExtra', []);
   aplicarUsuarios(Array.isArray(local)?local:[]);
-  cargarUsuariosExtra();
+  const usuarios = cargarUsuariosExtra();
   pintarLoginInfo();
+  programarMinuto();
   pintarEstadoSync();
   if(opsPendientes().length) sincronizar();   // lo que quedó sin subir de la vez anterior
-  cargarCortes();                             // los cortes por cambio de precio (cambian el número de planilla)
+  const cortesListos = cargarCortes();        // los cortes por cambio de precio (cambian el número de planilla)
+  if(!document.hidden) ponerAlDiaIngreso();   // si la pantalla está a la vista: la hora y los cierres, de entrada
+  // Con la hora ya medida (por si el reloj de la computadora está mal), la pantalla de ingreso se repinta sola
+  Promise.all([usuarios, cortesListos]).then(()=>horaVerificada(4000)).then(()=>{ if(!currentUser){ recalcularTurno(); pintarLoginInfo(); } }).catch(()=>{});
 });
 
 // ═══════════════════════════════════════════════════
@@ -1366,7 +1609,9 @@ function tick(){
     if(_ticks % 6 === 0){                                   // cada 30 segundos
       if(enLogin){ recalcularTurno(); pintarLoginInfo(); }
       else if(currentUser && currentUser.role==='admin') refrescarTurnoAdmin();
+      if(_horaCandidata) verificarHora();                   // una medición en duda no queda sin resolver
     }
+    if(_ticks % 12 === 0 && enLogin && !document.hidden) ponerAlDiaIngreso();     // cada minuto, si alguien puede estar mirando
     if(_ticks % 60 === 0){                                  // cada 5 minutos
       buscarActualizacion(enLogin && !document.getElementById('inp-pass').value);
       if(enLogin && !document.hidden) cargarCortes();
@@ -1381,7 +1626,11 @@ function tick(){
   }catch(e){ console.warn('tick:', e); }
 }
 setInterval(tick, 5000);
-document.addEventListener('visibilitychange', ()=>{ if(!document.hidden && currentUser){ sincronizar(); } });
+document.addEventListener('visibilitychange', alVolverAMirar);
+window.addEventListener('focus', ()=>{ if(!currentUser) alVolverAMirar(); else { try{ vigilarReloj(); }catch(e){} } });
+window.addEventListener('pageshow', (e)=>{ if(e && e.persisted && !currentUser) alVolverAMirar(); });     // la página vuelve tal cual estaba (botón Atrás)
+window.addEventListener('online', alVolverAMirar);
+document.addEventListener('resume', alVolverAMirar);          // la pestaña vuelve de estar congelada por el navegador
 // Si hay cambios que solo están en la memoria de esta ventana, el navegador pregunta antes de cerrarla
 window.addEventListener('beforeunload', (e)=>{ if(hayGuardadosPendientes()){ e.preventDefault(); e.returnValue=''; return ''; } });
 
@@ -1427,6 +1676,7 @@ async function doLogin(){
     }
 
     // La planilla que toca se calcula ahora, con la hora real y los cierres al día
+    await horaVerificada();      // si alguna respuesta puso en duda la hora, se confirma antes de decidir nada con ella
     recalcularTurno();
 
     // Verificar turno consecutivo (solo jefes de turno, no refuerzos ni admin)
@@ -1466,6 +1716,8 @@ function logout(){
   currentUser=null;
   showScreen('login');
   recalcularTurno(); pintarLoginInfo(); pintarEstadoSync(); pintarAvisoVersion();
+  programarMinuto();
+  if(!document.hidden) ponerAlDiaIngreso();
   // Resetear el "mostrar contraseña"
   const chk=document.getElementById('chk-show-pass');
   const inp=document.getElementById('inp-pass');
@@ -1773,6 +2025,7 @@ async function ejecutarCierre(){
   if(isCerrado(T.num)){ closeModal(); toast('Este turno ya está cerrado','error'); renderOpTable(); updateCierreBar(); return; }
   _cerrandoTurno = true;
   try{
+    await horaVerificada();      // la hora del cierre no se anota con una medición en duda
     // Los totales se calculan en este momento, con todo lo que haya cargado
     const {u,m}=turnoTotals();
     const op = encolar({doc:'cierres', tipo:'cerrar', k,
