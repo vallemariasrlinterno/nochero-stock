@@ -33,7 +33,7 @@ input:focus,select:focus{border-color:#185FA5;box-shadow:0 0 0 3px rgba(24,95,16
 .alert-success{background:#EAF3DE;color:#27500A}
 .alert-danger{background:#FCEBEB;color:#A32D2D}
 .alert-warning{background:#FAEEDA;color:#633806}
-.tab-bar{display:flex;gap:4px;margin-bottom:1rem;background:#f3f4f6;border-radius:10px;padding:4px}
+.tab-bar{flex-wrap:wrap;display:flex;gap:4px;margin-bottom:1rem;background:#f3f4f6;border-radius:10px;padding:4px}
 .tab{flex:1;padding:7px 4px;text-align:center;border-radius:8px;cursor:pointer;font-size:13px;border:none;background:transparent;color:#6b7280;transition:all .15s;font-family:inherit}
 .tab.active{background:#fff;color:#1a1a1a;font-weight:500;box-shadow:0 1px 3px rgba(0,0,0,.08)}
 .table-wrap{overflow-x:auto;border-radius:12px;border:1px solid #e5e7eb}
@@ -555,6 +555,7 @@ async function fbGuardar(docName, data, base){
       <button class="tab" onclick="showAdm('carga',this)"><i class="ti ti-edit"></i> Cargar turno</button>
       <button class="tab" onclick="showAdm('stock',this)"><i class="ti ti-refresh"></i> Sheets</button>
       <button class="tab" onclick="showAdm('usuarios',this)"><i class="ti ti-users"></i> Usuarios</button>
+      <button class="tab" onclick="showAdm('registro',this)"><i class="ti ti-shield-check"></i> Registro</button>
     </div>
     <div id="adm-content"></div>
   </div>
@@ -577,7 +578,7 @@ const START_TI=0; // mañana
 const P0=19186;   // primera planilla
 const TURNOS=['mañana','tarde','noche'];
 const CATS=['Lubricantes','Minimercado','Gas + Hielo'];
-const APP_VERSION = '2026.12.22.1';
+const APP_VERSION = '2026.12.28.1';
 // Identifica a ESTA pantalla (esta pestaña, desde que se abrió) entre todas las que usan la plataforma
 const SESION = Math.random().toString(36).slice(2,10) + Date.now().toString(36).slice(-5);
 
@@ -803,6 +804,12 @@ function adoptarRemoto(doc, datos, version){
 
 // Anota una operación: se ve al instante en pantalla y sale hacia la base.
 function encolar(datos){
+  if(datos.doc==='sales' && (datos.tipo==='sumar' || datos.tipo==='poner')){
+    try{
+      const v = LS.sales()[datos.k], n = Number(v && v[datos.cat] && v[datos.cat][datos.id])||0, q = Number(datos.qty)||0, d = datos.tipo==='sumar' ? n+q : q;
+      if(n!==d) regAnotar('carga', {p:Number(String(datos.k).slice(1)), ch:[{c:regProducto(datos.cat, datos.id), a:n>0?n:null, d:d>0?d:null}]});
+    }catch(e){ console.warn('registro:', e); }
+  }
   const op = Object.assign({}, datos, {ses:SESION, n:++_seq});
   op.uid = op.ses+'-'+op.n;                      // identificador de la operación (op.id es el producto)
   op.o = _ultimoOrden = Math.max(Date.now(), _ultimoOrden+1);
@@ -1667,10 +1674,12 @@ async function doLogin(){
 
     const user = USERS.find(u=>u.id===uid && (passes[u.id]||u.pass)===pass);
     if(!user){
+      regAnotar('fallido', {}, regNombreUsuario(uid));
       msg.innerHTML=`<div class="alert alert-danger"><i class="ti ti-alert-circle"></i> Usuario o contraseña incorrectos.${rp.ok?'':' (No hay conexión con la base: se comparó con la última contraseña que conoce esta computadora.)'}</div>`;
       return;
     }
     if(bloqueados[uid]){
+      regAnotar('fallido', {m:'bloqueado'}, user.name);
       msg.innerHTML='<div class="alert alert-danger" style="font-size:15px;font-weight:700;justify-content:center;padding:1rem"><i class="ti ti-ban"></i> NO AUTORIZADO</div>';
       return;
     }
@@ -1695,6 +1704,7 @@ async function doLogin(){
     }
 
     currentUser=user;
+    regAnotar('ingreso', user.role==='admin' ? {} : {p:T.num});
     msg.innerHTML='<div class="alert alert-info"><i class="ti ti-refresh"></i> Sincronizando datos...</div>';
     document.getElementById('inp-pass').value='';
 
@@ -1712,6 +1722,7 @@ async function doLogin(){
 function logout(){
   stopHeartbeat();
   const u=currentUser;
+  if(u) regAnotar('salida', u.role==='admin' ? {} : {p:T.num});
   if(u && u.role!=='admin') marcarTurnoInactivo(u, T.num);
   currentUser=null;
   showScreen('login');
@@ -1765,6 +1776,7 @@ function stopHeartbeat(){
 async function salirAlInicio(){
   stopHeartbeat();
   const u=currentUser, num=T.num;
+  if(u) regAnotar('salida', {p:num});
   try{ if(u && u.role!=='admin') await Promise.race([marcarTurnoInactivo(u, num), new Promise(r=>setTimeout(r, 1500))]); }catch(e){}
   recargarPagina();
 }
@@ -2030,6 +2042,7 @@ async function ejecutarCierre(){
     const {u,m}=turnoTotals();
     const op = encolar({doc:'cierres', tipo:'cerrar', k,
       datos:{user:currentUser.name,hora:ahoraAR().hhmm,fecha:T.fecha,fk:T.fk,ti:T.ti,planilla:T.num,nombre:T.nombre,totalU:u,totalM:m}});
+    regAnotar('cierre', {p:T.num, tot:m});
     document.getElementById('modal').innerHTML=`<div class="modal-overlay"><div class="modal" style="max-width:340px">
       <p style="margin:0;font-size:14px;color:#374151"><i class="ti ti-refresh"></i> Informando el cierre…<br><span style="font-size:12px;color:#6b7280">No cierres esta ventana.</span></p></div></div>`;
     // Se espera a que la base confirme (las ventas pendientes suben antes que el cierre)
@@ -2089,6 +2102,7 @@ async function refrescarUsuarios(){
 }
 function renderAdmContent(){
   const el=document.getElementById('adm-content');if(!el)return;
+  if(admSection==='registro'){ if(!document.getElementById('reg-panel')) regAbrir(el); return; }
   try{
     if(admSection==='resumen')el.innerHTML=renderResumen();
     else if(admSection==='turnos')el.innerHTML=renderTurnos();
@@ -2253,9 +2267,11 @@ function reabrirTurno(k,num){
 // se avisa y no cambia nada. Parten siempre de leer lo que hay, nunca de la copia local.
 async function confirmarReabrir(k){
   closeModal();
+  const era = LS.cierres()[k] || {};
   const r = await fbActualizar('cierres', (c)=>{ c = esMapa(c) ? c : {}; delete c[k]; return c; });
   if(!r.ok){ toast('No se pudo reabrir el turno: '+r.error,'error'); return; }
   adoptarRemoto('cierres', r.datos, r.version);
+  regAnotar('reapertura', {p:Number(k.slice(1)), tot:era.totalM||0, o:era.user});
   toast('✓ Turno reabierto','success'); renderAdmContent();
 }
 function borrarTurno(k,num){
@@ -2266,9 +2282,12 @@ function borrarTurno(k,num){
 async function confirmarBorrar(k){
   closeModal();
   if(!(await baseAlDia())){ toast('No se pudo borrar: hay cambios de esta computadora sin subir (sin conexión)','error'); return; }
+  const era = LS.cierres()[k] || {}, eranVentas = LS.sales()[k];
   const rs = await fbActualizar('sales', (v)=>{ v = esMapa(v) ? v : {}; delete v[k]; return v; });
   if(!rs.ok){ toast('No se pudo borrar el turno: '+rs.error,'error'); return; }
   adoptarRemoto('sales', rs.datos, rs.version);
+  regVentas(k, eranVentas, null);
+  regAnotar('eliminado', {p:Number(k.slice(1)), tot:era.totalM||0, o:era.user});
   const rc = await fbActualizar('cierres', (c)=>{ c = esMapa(c) ? c : {}; delete c[k]; return c; });
   if(!rc.ok){ toast('Se borraron las ventas pero NO el cierre ('+rc.error+'). Volvé a borrarlo.','error'); renderAdmContent(); return; }
   adoptarRemoto('cierres', rc.datos, rc.version);
@@ -2704,8 +2723,10 @@ async function guardarEdicion(k){
   }
   if(!hayCasilleros){ toast('No se pudo guardar: no hay nada para corregir en pantalla','error'); return; }
   if(!(await baseAlDia())){ toast('No se pudo guardar: hay cambios de esta computadora sin subir (sin conexión)','error'); return; }
+  const antesReg = LS.sales()[k], duenoReg = (LS.cierres()[k]||{}).user;
   const rs = await fbActualizar('sales', (v)=>{ v = esMapa(v) ? v : {}; v[k]=nuevo; return v; });
   if(!rs.ok){ toast('No se pudieron guardar las correcciones: '+rs.error,'error'); return; }
+  regVentas(k, antesReg, nuevo, {corr:1, o:duenoReg});
   adoptarRemoto('sales', rs.datos, rs.version);
   const rc = await fbActualizar('cierres', (c)=>{
     c = esMapa(c) ? c : {};
@@ -2720,7 +2741,7 @@ async function guardarEdicion(k){
 }
 
 function getP0real(){return parseInt(localStorage.getItem('nv4_p0')||String(P0));}
-function setP0real(n){localStorage.setItem('nv4_p0',String(n));}
+function setP0real(n){regAnotar('ajuste', {m:'Ajustó la numeración de planillas en esta computadora'});localStorage.setItem('nv4_p0',String(n));}
 
 // Variables para carga de turno pasado
 let _cargaFk = null;
@@ -2942,6 +2963,7 @@ async function ejecutarCierrePasado(num, fk, ti){
   });
   if(!r.ok){ toast('No se pudo informar la planilla: '+r.error,'error'); return; }
   adoptarRemoto('cierres', r.datos, r.version);
+  if(!yaEstaba) regAnotar('cierre', {p:num, tot:totalM});
   _cargaFk=null; _cargaTi=null;
   if(yaEstaba) toast('La planilla '+pStr(num)+' ya figuraba cerrada por '+(yaEstaba.user||'otra persona'),'error');
   else toast('✓ Planilla '+pStr(num)+' cerrada e informada','success');
@@ -3011,6 +3033,7 @@ function reiniciarStockDesdeAhora(){
 async function confirmarReinicioStock(num){
   closeModal();
   const r = await setPlanillaCorte(num);
+  if(r.ok) regAnotar('ajuste', {m:`Reinició el stock: cuenta desde la planilla #${num}`});
   if(!r.ok){ toast('No se pudo reiniciar el stock: '+r.error,'error'); return; }
   await loadAllSheets();
   toast('✓ Stock reiniciado desde planilla '+pStr(num),'success');
@@ -3040,6 +3063,7 @@ function ajustarPlanilla(){
   setTimeout(()=>location.reload(),1200);
 }
 function resetPlanilla(){
+  regAnotar('ajuste', {m:'Volvió la numeración de planillas al valor original en esta computadora'});
   localStorage.removeItem('nv4_p0');
   toast('Planilla reseteada al valor original','success');
   setTimeout(()=>location.reload(),1200);
@@ -3054,6 +3078,7 @@ async function toggleBloqueo(uid, nombre){
     const r = await fbActualizar('bloqueados', (b)=>{ b = esMapa(b) ? b : {}; delete b[uid]; return b; });
     if(!r.ok){ toast('No se pudo desbloquear: '+r.error,'error'); return; }
     guardarLocal('nv4_bloqueados', r.datos);
+    regAnotar('usuario', {m:`Desbloqueó a ${nombre}`});
     toast(`✓ ${nombre} desbloqueado`,'success');
     renderAdmContent();
   } else {
@@ -3068,6 +3093,7 @@ async function confirmarBloqueo(uid, nombre){
   const r = await fbActualizar('bloqueados', (b)=>{ b = esMapa(b) ? b : {}; b[uid]=true; return b; });
   if(!r.ok){ toast('No se pudo bloquear: '+r.error,'error'); return; }
   guardarLocal('nv4_bloqueados', r.datos);
+  regAnotar('usuario', {m:`Bloqueó a ${nombre}`});
   toast(`${nombre} bloqueado`,'error');
   renderAdmContent();
 }
@@ -3151,6 +3177,7 @@ async function guardarUsuarioNuevo(){
   guardarLocal('nv4_usuariosExtra', r.datos);
   aplicarUsuarios(r.datos);
   closeModal();
+  regAnotar('usuario', {m:`Agregó al usuario ${nombre} (${cargo})`});
   toast(`✓ ${nombre} agregado — ya puede entrar en ambas plataformas`,'success');
   renderAdmContent();
 }
@@ -3165,6 +3192,7 @@ async function confirmarEliminarUsuario(uid,nombre){
   if(!r.ok){ toast('No se pudo eliminar: '+r.error,'error'); return; }
   guardarLocal('nv4_usuariosExtra', r.datos);
   aplicarUsuarios(r.datos);
+  regAnotar('usuario', {m:`Eliminó al usuario ${nombre}`});
   toast(`${nombre} eliminado`,'error');
   renderAdmContent();
 }
@@ -3185,6 +3213,7 @@ async function guardarPass(uid){
   // guardaba entera la copia de esta computadora: si estaba vieja, pisaba las demás).
   const r = await fbActualizar('passes', (p)=>{ p = esMapa(p) ? p : {}; p[uid]=v; return p; });
   if(!r.ok){ toast('No se pudo cambiar la contraseña: '+r.error,'error'); return; }
+  regAnotar('usuario', {m:`Cambió la contraseña de ${regNombreUsuario(uid)}`});
   guardarLocal('nv4_passes', r.datos);
   closeModal();
   toast(`✓ Contraseña de ${USERS.find(u=>u.id===uid)?.name} actualizada en todos los dispositivos`,'success');
@@ -3208,6 +3237,285 @@ function toast(msg,type=''){
   const el=document.getElementById('toast');
   el.textContent=msg;el.className=type;el.classList.add('show');
   clearTimeout(toastT);toastT=setTimeout(()=>el.classList.remove('show'),3000);
+}
+
+const REG_APP = 'N';
+// ═══════════════════════════════════════════════════
+// REGISTRO DE ACTIVIDAD (pedido de Pablo del 28/12/2026) — mismo código en las dos plataformas
+// ═══════════════════════════════════════════════════
+// Quién entró, quién salió, quién erró la contraseña y qué cambió cada uno, con el valor de antes y el
+// de después. Reglas:
+//  · Solo agrega: cada tanda es un documento NUEVO (combustible/registro_<fecha y hora>_<equipo>_<azar>),
+//    que se crea con la condición "que no exista". Nada en la plataforma lo modifica ni lo borra.
+//  · Nunca frena ni hace fallar el trabajo: si no hay internet queda en esta computadora y sube después.
+//  · Cada tanda nombra a la anterior del mismo equipo: si falta una, el panel lo dice.
+//  · Las contraseñas no se escriben nunca, ni la vieja, ni la nueva, ni la que se probó mal.
+const REG_BASE = `https://firestore.googleapis.com/v1/projects/${FB_PROJECT}/databases/(default)/documents/combustible`;
+const REG_PREFIJO = 'vm_reg:';            // las dos plataformas comparten el navegador: cualquiera sube lo pendiente
+const REG_MAX_COLA = 800;                 // tandas sin subir: el lugar del navegador es primero para las planillas
+const REG_ESPERA_MS = 3000, REG_AJENA_MS = 60000;
+let _regAbierta = null, _regTimer = null, _regSubiendo = false, _regMem = {}, _regMias = {}, _regFreno = 0;
+
+function regEquipo(){
+  try{
+    let e = localStorage.getItem('vm_equipo');
+    if(!e || !/^[a-z0-9]{4,8}$/.test(e)){ e = Math.random().toString(36).slice(2,7).padEnd(5,'0'); localStorage.setItem('vm_equipo', e); }
+    return e;
+  }catch(e){ return _regMem.__equipo || (_regMem.__equipo = 'x'+Math.random().toString(36).slice(2,6).padEnd(4,'0')); }
+}
+function regAparato(){
+  const u = String((typeof navigator!=='undefined' && navigator.userAgent) || '');
+  const so = /iPhone|iPad/.test(u) ? 'iPhone/iPad' : /Android/.test(u) ? 'Android' : /Windows/.test(u) ? 'Windows' : /Mac OS/.test(u) ? 'Mac' : /Linux/.test(u) ? 'Linux' : 'otro';
+  const nav = /Edg\//.test(u) ? 'Edge' : /Firefox\//.test(u) ? 'Firefox' : /Chrome\//.test(u) ? 'Chrome' : /Safari\//.test(u) ? 'Safari' : '';
+  return so+(nav?' · '+nav:'');
+}
+function regFechaHora(ms){ const d = new Date(ms-3*3600000).toISOString(); return {fk:d.slice(0,10), hora:d.slice(11,19), sello:d.slice(0,19).replace(/[-:T]/g,'')}; }
+function regClaves(){
+  const l = Object.keys(_regMem).filter(k=>k.indexOf(REG_PREFIJO)===0);
+  try{ for(let i=0;i<localStorage.length;i++){ const c = localStorage.key(i); if(c && c.indexOf(REG_PREFIJO)===0 && l.indexOf(c)<0) l.push(c); } }catch(e){}
+  return l.sort();
+}
+function regLeerTanda(c){ try{ const v = _regMem[c] || localStorage.getItem(c); return v ? JSON.parse(v) : null; }catch(e){ return null; } }
+function regGuardarTanda(c, t){
+  const txt = JSON.stringify(t);
+  try{ localStorage.setItem(c, txt); delete _regMem[c]; }catch(e){ _regMem[c] = txt; }
+}
+function regQuitarTanda(c){ delete _regMem[c]; delete _regMias[c]; try{ localStorage.removeItem(c); }catch(e){} }
+
+// Anota un hecho. No tira nunca y no espera a nada.
+function regAnotar(e, datos, quien){
+  try{
+    const ev = Object.assign({t:Math.round(ahoraReal()), q:(quien!==undefined && quien!==null) ? quien : (currentUser ? currentUser.name : ''), e}, datos||{});
+    if(!_regAbierta){
+      if(regClaves().length >= REG_MAX_COLA) return;
+      const eq = regEquipo(), id = 'registro_'+regFechaHora(ev.t).sello+'_'+eq+'_'+Math.random().toString(36).slice(2,8).padEnd(6,'0');
+      let prev = '';
+      try{ prev = localStorage.getItem('vm_reg_ultima') || ''; localStorage.setItem('vm_reg_ultima', id); }catch(_){}
+      _regAbierta = {clave:REG_PREFIJO+id, tanda:{id, act:Date.now(), v:1, app:REG_APP, eq, ap:regAparato(), prev, ev:[]}};
+      _regMias[_regAbierta.clave] = true;
+    }
+    const t = _regAbierta.tanda, ult = t.ev[t.ev.length-1];
+    // Varios cambios seguidos de la misma persona en la misma planilla van en un solo renglón
+    if(e==='carga' && ult && ult.e==='carga' && ult.q===ev.q && ult.p===ev.p && ult.o===ev.o){
+      ev.ch.forEach(c=>{
+        const y = ult.ch.find(x=>x.c===c.c);
+        if(y && regIgual(y.d, c.a)) y.d = c.d; else ult.ch.push(c);
+      });
+      ult.t = ev.t;
+    } else t.ev.push(ev);
+    t.act = Date.now();
+    regGuardarTanda(_regAbierta.clave, t);
+    if(_regTimer) clearTimeout(_regTimer);
+    _regTimer = setTimeout(regSubir, e==='carga' ? REG_ESPERA_MS : 300);
+  }catch(err){ console.warn('registro:', err); }
+}
+function regIgual(a, b){ return (a===undefined ? null : a) === (b===undefined ? null : b); }
+
+// Sube lo pendiente. Repetir una tanda no la duplica: el nombre es el mismo y solo se crea si no existe.
+async function regSubir(){
+  if(_regSubiendo) return;
+  if(Date.now() < _regFreno) return;
+  _regSubiendo = true;
+  try{
+    if(_regTimer){ clearTimeout(_regTimer); _regTimer = null; }
+    _regAbierta = null;                                   // lo que se anote desde acá va en otra tanda
+    for(const c of regClaves()){
+      const t = regLeerTanda(c);
+      if(!t || !t.id || !Array.isArray(t.ev) || !t.ev.length){ if(!(_regAbierta && _regAbierta.clave===c)) regQuitarTanda(c); continue; }
+      if(_regAbierta && _regAbierta.clave===c) continue;
+      if(!_regMias[c] && Math.abs(Date.now()-(t.act||0)) < REG_AJENA_MS) continue;       // de otra pestaña que la está usando
+      const cuerpo = Object.assign({}, t); delete cuerpo.id; delete cuerpo.act;
+      const texto = JSON.stringify(cuerpo);
+      let r = await fbEscribirUnaVez(t.id, texto, REG_BASE, {noExiste:true});
+      if(!r.ok && !r.conflicto && !r.incierto && r.status===400) r = await fbEscribirUnaVez(t.id, texto, REG_BASE, null);
+      if(r.ok || r.conflicto){ regQuitarTanda(c); continue; }
+      _regFreno = Date.now() + (r.incierto ? 20000 : 600000);                            // sin conexión, o la base no lo acepta
+      break;
+    }
+  }catch(e){ console.warn('registro:', e); }
+  finally{ _regSubiendo = false; }
+}
+setInterval(()=>{ if(!_regTimer && regClaves().length) regSubir(); }, 30000);
+
+// ── Lectura (panel del administrador) ──
+async function regLeer(desde, hasta){
+  const ruta = `projects/${FB_PROJECT}/databases/(default)/documents/combustible/`;
+  const filtro = (op, v)=>({fieldFilter:{field:{fieldPath:'__name__'}, op, value:{referenceValue:ruta+v}}});
+  let url = REG_BASE.replace(/\/combustible$/, '')+':runQuery?key='+FB_API_KEY, ini = 'registro_'+desde.replace(/-/g,''), op = 'GREATER_THAN_OR_EQUAL';
+  const fin = 'registro_'+hasta.replace(/-/g,'')+'~', tandas = [], LOTE = 500;
+  for(let vuelta=0; vuelta<20; vuelta++){
+    let r;
+    try{
+      r = await pedir(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({structuredQuery:{
+        from:[{collectionId:'combustible'}], where:{compositeFilter:{op:'AND', filters:[filtro(op, ini), filtro('LESS_THAN', fin)]}},
+        orderBy:[{field:{fieldPath:'__name__'}, direction:'ASCENDING'}], limit:LOTE}})});
+    }catch(e){ return {ok:false, error:'no hay conexión con la base'}; }
+    if(!r.ok || !Array.isArray(r.json)) return {ok:false, error:'la base no respondió la consulta (HTTP '+r.status+')'};
+    const docs = r.json.filter(x=>x && x.document);
+    docs.forEach(x=>{
+      const id = String(x.document.name).split('/').pop();
+      try{ const d = JSON.parse(x.document.fields.data.stringValue); if(d && Array.isArray(d.ev)) tandas.push(Object.assign(d, {id, subido:Date.parse(x.document.createTime)||0, tocado:!!x.document.updateTime && x.document.updateTime!==x.document.createTime})); else throw 0; }
+      catch(e){ tandas.push({id, danada:true, ev:[]}); }
+    });
+    if(docs.length<LOTE) return {ok:true, tandas};
+    ini = String(docs[docs.length-1].document.name).split('/').pop(); op = 'GREATER_THAN';
+  }
+  return {ok:true, tandas, cortado:true};
+}
+// Todos los hechos en una sola lista, del más nuevo al más viejo
+function regHechos(tandas){
+  const l = [];
+  tandas.forEach(t=>t.ev.forEach((ev,i)=>{ if(ev && ev.t) l.push(Object.assign({}, ev, {app:t.app, eq:t.eq, ap:t.ap, subido:t.subido, o2:i, ch:Array.isArray(ev.ch)?ev.ch:[]})); }));
+  return l.sort((a,b)=>b.t-a.t || b.o2-a.o2);
+}
+const REG_NOMBRE_APP = {C:'Combustibles', N:'Stock Nochero'};
+function regEsc(s){ return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function regPl(p){ return p ? '#'+p : ''; }
+function regPlata(n){ return (Number(n)<0?'−':'')+'$'+Math.abs(Number(n)||0).toLocaleString('es-AR'); }
+function regValor(v){ return v===null || v===undefined || v==='' ? 'vacío' : (typeof v==='number' ? v.toLocaleString('es-AR') : String(v)); }
+function regHora(ms){ return regFechaHora(ms).hora.slice(0,5); }
+function regDia(ms){ const p = regFechaHora(ms).fk.split('-'); return p[2]+'/'+p[1]; }
+function regCorrige(c){ return !regIgual(c.a, null) && c.a!==''; }            // había algo cargado y se cambió o se quitó
+function regTexto(h){
+  const cierre = ()=> (h.app==='N' ? `total ${regPlata(h.tot)}` : `vendido ${regPlata(h.tot)}, efectivo ${regPlata(h.ef)}, diferencia ${regPlata(h.dif)}`);
+  switch(h.e){
+    case 'ingreso': return 'Entró';
+    case 'salida': return 'Salió';
+    case 'fallido': return h.m==='bloqueado' ? 'Quiso entrar estando bloqueado' : 'Contraseña incorrecta';
+    case 'abrio': return 'Abrió la planilla'+(h.o && h.o!==h.q ? ' que estaba cargando '+h.o : '');
+    case 'cierre': return `Cerró la planilla: ${cierre()}`;
+    case 'reapertura': return `Reabrió la planilla${h.o?' que había cerrado '+h.o:''}: ${cierre()}`;
+    case 'eliminado': return `Borró la planilla${h.o?' que había cerrado '+h.o:''}: ${cierre()}`;
+    case 'recuperado': return 'Recuperó la planilla de la papelera';
+    case 'cobranza': return h.x ? `Borró el pago de ${h.x}` : `Registró el pago de ${h.n}`;
+    case 'usuario': return h.m;
+    case 'ajuste': return h.m;
+    case 'carga': return h.o && h.o!==h.q ? `En la planilla que estaba cargando ${h.o}` : (h.corr ? 'Corrigió la planilla desde el panel' : 'Cargó');
+    default: return h.e+(h.m?': '+h.m:'');
+  }
+}
+
+// ── Señales: lo que conviene mirar primero. No acusan a nadie: casi siempre tienen una explicación. ──
+const REG_DIF_ALTA = 10000;
+function regSenales(tandas, hechos){
+  const s = [], add = (n, t, txt)=>s.push({n, t, txt});
+  const viejo = hechos.slice().sort((a,b)=>a.t-b.t || a.o2-b.o2);
+  const agrupar = (lista, clave)=>{ const m = new Map(); lista.forEach(h=>{ const k = clave(h); if(!m.has(k)) m.set(k, []); m.get(k).push(h); }); return m; };
+  agrupar(viejo.filter(h=>h.e==='fallido'), h=>h.q+'|'+regFechaHora(h.t).fk).forEach(l=>{
+    if(l.length>=3 || l.some(h=>h.m==='bloqueado')) add(2, l[l.length-1].t, `<b>${regEsc(l[0].q)}</b>: ${l.length} intento${l.length>1?'s':''} de ingreso fallido${l.length>1?'s':''} (${regHora(l[0].t)}${l.length>1?' a '+regHora(l[l.length-1].t):''})`);
+  });
+  agrupar(viejo.filter(h=>h.e==='carga' && h.o && h.o!==h.q), h=>h.app+h.q+'|'+h.o+'|'+h.p).forEach(l=>{
+    add(2, l[l.length-1].t, `<b>${regEsc(l[0].q)}</b> cambió la planilla <b>${regPl(l[0].p)}</b> que estaba cargando <b>${regEsc(l[0].o)}</b> (${l.reduce((n,h)=>n+h.ch.length,0)} cambios)`);
+  });
+  viejo.forEach(h=>{
+    if(h.e==='carga') h.ch.forEach(c=>{
+      if(!regCorrige(c)) return;
+      const baja = typeof c.a==='number' && (Number(c.d)||0) < c.a;
+      if(h.app==='C' && /^Sobre /.test(c.c) && baja) add(2, h.t, `<b>${regEsc(h.q)}</b> bajó el efectivo del ${regEsc(c.c.toLowerCase())} de ${regPlata(c.a)} a ${regPlata(c.d)} en la <b>${regPl(h.p)}</b>`);
+      else if(h.app==='C' && /^(Fiado|Pago en efectivo)/.test(c.c) && regIgual(c.d, null)) add(1, h.t, `<b>${regEsc(h.q)}</b> quitó de la <b>${regPl(h.p)}</b>: ${regEsc(c.c)} (${regEsc(c.a)})`);
+      else if(h.app==='N' && baja) add(1, h.t, `<b>${regEsc(h.q)}</b> bajó en la <b>${regPl(h.p)}</b> la venta de ${regEsc(c.c)}: de ${regValor(c.a)} a ${c.d||0}`);
+    });
+    if(h.e==='cierre' && h.app==='C' && Math.abs(h.dif||0)>=REG_DIF_ALTA) add(2, h.t, `La <b>${regPl(h.p)}</b> la cerró <b>${regEsc(h.q)}</b> con una diferencia de caja de ${regPlata(h.dif)}`);
+    if(h.e==='reapertura' || h.e==='eliminado' || h.e==='recuperado') add(1, h.t, `<b>${regEsc(h.q)}</b>: ${regEsc(regTexto(h))} (<b>${regPl(h.p)}</b>)`);
+    if(h.e==='usuario' || h.e==='ajuste' || (h.e==='cobranza' && h.x)) add(1, h.t, `<b>${regEsc(h.q)}</b>: ${regEsc(regTexto(h))}`);
+  });
+  agrupar(viejo.filter(h=>h.app==='N' && h.e==='carga' && !h.corr), h=>h.p).forEach(l=>{
+    const quienes = [...new Set(l.map(h=>h.q))];
+    if(quienes.length>1) add(2, l[l.length-1].t, `En Stock Nochero, a la <b>${regPl(l[0].p)}</b> le cargaron ventas ${quienes.length} personas: <b>${quienes.map(regEsc).join(', ')}</b>`);
+  });
+  agrupar(viejo.filter(h=>h.e==='ingreso'), h=>h.q+'|'+regFechaHora(h.t).fk).forEach(l=>{
+    const eq = [...new Set(l.map(h=>h.eq))];
+    if(eq.length>1) add(1, l[l.length-1].t, `<b>${regEsc(l[0].q)}</b> entró desde ${eq.length} equipos distintos el mismo día`);
+  });
+  // ¿Falta alguna tanda en el medio? Cada una nombra a la anterior de su equipo.
+  const ids = new Set(tandas.map(t=>t.id)), primera = tandas.length ? tandas[0].id.slice(9,17) : '';
+  tandas.forEach(t=>{
+    if(t.danada) add(3, 0, `Hay un tramo del registro dañado (${regEsc(t.id)})`);
+    else{
+      if(t.tocado) add(3, t.subido, `Un tramo del registro se modificó después de guardado (${regEsc(t.id)})`);
+      if(t.prev && t.prev.slice(9,17)>=primera && !ids.has(t.prev)) add(3, t.subido, `Falta un tramo del registro del equipo ${regEsc(t.eq)}, antes de las ${regHora((t.ev[0]||{}).t||0)} del ${regDia((t.ev[0]||{}).t||0)}. Puede ser que todavía no haya subido por falta de internet, o que lo hayan borrado`);
+    }
+  });
+  return s.sort((a,b)=>b.n-a.n || b.t-a.t);
+}
+
+// ── Pantalla ──
+let _regVista = {desde:null, hasta:null, quien:'', que:'', p:'', tope:200}, _regDatos = null, _regPedido = 0;
+function regPuedeVer(){ return !!currentUser && currentUser.role==='admin'; }
+async function regAbrir(el){
+  if(!regPuedeVer() || !el) return;
+  const hoy = regFechaHora(ahoraReal()).fk;
+  if(!_regVista.desde){ _regVista.desde = hoy; _regVista.hasta = hoy; }
+  const mio = ++_regPedido;
+  el.innerHTML = '<div class="card" id="reg-panel"><p style="margin:0;color:#6b7280;font-size:14px"><i class="ti ti-refresh"></i> Leyendo el registro…</p></div>';
+  await regSubir();
+  const r = await regLeer(_regVista.desde, _regVista.hasta);
+  if(mio!==_regPedido || !regPuedeVer() || !document.getElementById('reg-panel')) return;
+  _regDatos = r;
+  regPintar();
+}
+function regPintar(){
+  const caja = document.getElementById('reg-panel');
+  if(!caja || !regPuedeVer()) return;
+  const v = _regVista, r = _regDatos || {ok:false, error:''};
+  const campo = (t, h)=>`<div><label style="font-size:12px;color:#6b7280;display:block;margin-bottom:3px">${t}</label>${h}</div>`;
+  const est = 'style="padding:7px 9px;border:1px solid #d1d5db;border-radius:8px;font-size:13px;font-family:inherit;width:auto"';
+  let cuerpo;
+  if(!r.ok) cuerpo = `<div class="alert alert-danger" style="margin-top:12px"><span>No se pudo leer el registro: ${regEsc(r.error)}.</span></div>`;
+  else{
+    const todos = regHechos(r.tandas), senales = regSenales(r.tandas, todos);
+    const tipos = {ingresos:h=>['ingreso','salida','fallido'].indexOf(h.e)>=0, corregido:h=>h.e==='carga' && h.ch.some(regCorrige), cierres:h=>['cierre','reapertura','eliminado','recuperado'].indexOf(h.e)>=0, admin:h=>['usuario','ajuste','cobranza','reapertura','eliminado','recuperado'].indexOf(h.e)>=0};
+    const lista = todos.filter(h=>(!v.quien || h.q===v.quien) && (!v.que || tipos[v.que](h)) && (!v.p || String(h.p||'')===v.p));
+    const gente = [...new Set(todos.map(h=>h.q).filter(Boolean))].sort();
+    const color = {3:'#FCEBEB', 2:'#FAEEDA', 1:'#f3f4f6'};
+    const fila = h=>{
+      const valor = (c, x)=> (typeof x==='number' && h.app==='C' && !/^Pico /.test(c.c)) ? regPlata(x) : regValor(x);
+      const ch = v.que==='corregido' ? h.ch.filter(regCorrige) : h.ch;
+      const det = ch.map(c=>`<div style="${regCorrige(c)?'background:#FAEEDA;border-radius:4px;padding:1px 5px;margin:1px 0;display:table':''}">${regEsc(c.c)}: ${regCorrige(c)?`<s>${regEsc(valor(c,c.a))}</s> → `:''}<b>${regEsc(regCorrige(c) && regIgual(c.d,null) ? 'quitado' : valor(c,c.d))}</b></div>`).join('');
+      const tarde = h.subido && h.subido-h.t > 15*60000;
+      return `<tr class="reg-fila"><td style="white-space:nowrap;vertical-align:top">${v.desde!==v.hasta?regDia(h.t)+' ':''}${regHora(h.t)}${tarde?`<br><span style="font-size:11px;color:#854F0B">subió ${regDia(h.subido)} ${regHora(h.subido)}</span>`:''}</td><td style="vertical-align:top"><b>${regEsc(h.q||'—')}</b></td><td style="vertical-align:top;white-space:nowrap">${regEsc(regPl(h.p))}</td><td style="vertical-align:top;font-size:13px">${regEsc(regTexto(h))}${det}</td><td style="vertical-align:top;font-size:11.5px;color:#6b7280">${regEsc(REG_NOMBRE_APP[h.app]||'')}<br>${regEsc(h.ap||'')} · ${regEsc(h.eq||'')}</td></tr>`;
+    };
+    cuerpo = `
+      <div id="reg-senales" style="margin:14px 0 6px"><strong style="font-size:14px">Para mirar primero</strong>
+        ${senales.length ? senales.slice(0,40).map(x=>`<div class="reg-senal" style="background:${color[x.n]};border-radius:8px;padding:7px 10px;margin-top:5px;font-size:13px">${x.txt}${x.t?` <span style="color:#6b7280">· ${regDia(x.t)} ${regHora(x.t)}</span>`:''}</div>`).join('')+(senales.length>40?`<p style="font-size:12px;color:#6b7280">y ${senales.length-40} más.</p>`:'')+'<p style="font-size:12px;color:#6b7280;margin:6px 0 0">Son avisos para revisar, no una acusación: muchas veces es la corrección de un error de carga.</p>'
+          : '<p style="font-size:13px;color:#6b7280;margin:5px 0 0">Nada fuera de lo común en estas fechas.</p>'}
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin:14px 0 10px">
+        ${campo('Persona', `<select id="reg-quien" ${est} onchange="regFiltro('quien',this.value)"><option value="">Todos</option>${gente.map(g=>`<option value="${regEsc(g)}" ${g===v.quien?'selected':''}>${regEsc(g)}</option>`).join('')}</select>`)}
+        ${campo('Qué', `<select id="reg-que" ${est} onchange="regFiltro('que',this.value)">${[['','Todo'],['corregido','Solo lo que se cambió después de cargado'],['cierres','Cierres, reaperturas y borrados'],['ingresos','Ingresos y salidas'],['admin','Lo que hizo la administración']].map(o=>`<option value="${o[0]}" ${o[0]===v.que?'selected':''}>${o[1]}</option>`).join('')}</select>`)}
+        ${campo('Planilla', `<input id="reg-p" type="text" inputmode="numeric" placeholder="Todas" value="${regEsc(v.p)}" ${est} size="8" onchange="regFiltro('p',this.value.replace(/[^0-9]/g,''))">`)}
+      </div>
+      ${lista.length ? `<div class="table-wrap"><table id="reg-tabla"><thead><tr><th>Hora</th><th>Quién</th><th>Planilla</th><th>Qué hizo</th><th>Dónde</th></tr></thead><tbody>${lista.slice(0,v.tope).map(fila).join('')}</tbody></table></div>${lista.length>v.tope?`<div style="text-align:center;margin-top:10px"><button class="btn btn-sm" onclick="regFiltro('tope',${v.tope+300})">Ver más (quedan ${lista.length-v.tope})</button></div>`:''}`
+        : '<p style="font-size:14px;color:#6b7280">No hay nada anotado con estos filtros.</p>'}
+      ${r.cortado?'<p style="font-size:12px;color:#A32D2D">Son demasiados días para mostrarlos juntos: elegí un rango más corto.</p>':''}`;
+  }
+  caja.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:flex-end;gap:10px;flex-wrap:wrap">
+      <div><strong style="font-size:16px"><i class="ti ti-shield-check"></i> Registro de actividad</strong><div style="font-size:12.5px;color:#6b7280">Combustibles Cierre y Stock Nochero juntos. Desde acá no se puede modificar ni borrar.</div></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">
+        ${campo('Desde', `<input id="reg-desde" type="date" value="${v.desde}" ${est}>`)}${campo('Hasta', `<input id="reg-hasta" type="date" value="${v.hasta}" ${est}>`)}
+        <button class="btn btn-primary btn-sm" onclick="regBuscar()">Ver</button>
+      </div>
+    </div>${cuerpo}`;
+}
+function regFiltro(k, val){ _regVista[k] = val; if(k!=='tope') _regVista.tope = 200; regPintar(); }
+function regBuscar(){
+  let d = document.getElementById('reg-desde').value, h = document.getElementById('reg-hasta').value;
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(d) || !/^\d{4}-\d{2}-\d{2}$/.test(h)){ toast('Elegí las dos fechas','error'); return; }
+  if(d>h){ const x = d; d = h; h = x; }
+  Object.assign(_regVista, {desde:d, hasta:h, tope:200});
+  const caja = document.getElementById('reg-panel');
+  if(caja) regAbrir(caja.parentNode);
+}
+
+// ── Qué se anota en Stock Nochero ──
+function regNombreUsuario(uid){ return (USERS.find(u=>u.id===uid)||{}).name || uid; }
+function regProducto(cat, id){ const p = (products[cat]||[]).find(x=>x.id===id); return p ? p.nombre : id; }
+
+function regVentas(k, a, b, extra){
+  const ch = [], v = (m,c,i)=>{ const n = m && esMapa(m[c]) ? Number(m[c][i]) : 0; return n>0 ? n : null; };
+  CATS.forEach(cat=>{ new Set(Object.keys((a&&a[cat])||{}).concat(Object.keys((b&&b[cat])||{}))).forEach(id=>{ const x = v(a,cat,id), y = v(b,cat,id); if(x!==y) ch.push({c:regProducto(cat,id), a:x, d:y}); }); });
+  if(ch.length) regAnotar('carga', Object.assign({p:Number(String(k).slice(1)), ch}, extra||{}));
 }
 </script>
 </body>
