@@ -578,7 +578,7 @@ const START_TI=0; // mañana
 const P0=19186;   // primera planilla
 const TURNOS=['mañana','tarde','noche'];
 const CATS=['Lubricantes','Minimercado','Gas + Hielo'];
-const APP_VERSION = '2026.12.28.1';
+const APP_VERSION = '2026.12.30.1';
 // Identifica a ESTA pantalla (esta pestaña, desde que se abrió) entre todas las que usan la plataforma
 const SESION = Math.random().toString(36).slice(2,10) + Date.now().toString(36).slice(-5);
 
@@ -3288,7 +3288,7 @@ function regAnotar(e, datos, quien){
     const ev = Object.assign({t:Math.round(ahoraReal()), q:(quien!==undefined && quien!==null) ? quien : (currentUser ? currentUser.name : ''), e}, datos||{});
     if(!_regAbierta){
       if(regClaves().length >= REG_MAX_COLA) return;
-      const eq = regEquipo(), id = 'registro_'+regFechaHora(ev.t).sello+'_'+eq+'_'+Math.random().toString(36).slice(2,8).padEnd(6,'0');
+      const eq = regEquipo(), id = 'registro_'+regFechaHora(ahoraReal()).sello+'_'+eq+'_'+Math.random().toString(36).slice(2,8).padEnd(6,'0');
       let prev = '';
       try{ prev = localStorage.getItem('vm_reg_ultima') || ''; localStorage.setItem('vm_reg_ultima', id); }catch(_){}
       _regAbierta = {clave:REG_PREFIJO+id, tanda:{id, act:Date.now(), v:1, app:REG_APP, eq, ap:regAparato(), prev, ev:[]}};
@@ -3313,11 +3313,11 @@ function regIgual(a, b){ return (a===undefined ? null : a) === (b===undefined ? 
 
 // Sube lo pendiente. Repetir una tanda no la duplica: el nombre es el mismo y solo se crea si no existe.
 async function regSubir(){
+  if(_regTimer){ clearTimeout(_regTimer); _regTimer = null; }
   if(_regSubiendo) return;
   if(Date.now() < _regFreno) return;
   _regSubiendo = true;
   try{
-    if(_regTimer){ clearTimeout(_regTimer); _regTimer = null; }
     _regAbierta = null;                                   // lo que se anote desde acá va en otra tanda
     for(const c of regClaves()){
       const t = regLeerTanda(c);
@@ -3363,9 +3363,11 @@ async function regLeer(desde, hasta){
   return {ok:true, tandas, cortado:true};
 }
 // Todos los hechos en una sola lista, del más nuevo al más viejo
+// 'fuera': tandas del día anterior y del siguiente. Se leen por si traen algo hecho, o subido, en los días que se están mirando
+function regEnRango(ms){ const d = ms ? regFechaHora(ms).fk : ''; return d>=_regVista.desde && d<=_regVista.hasta; }
 function regHechos(tandas){
   const l = [];
-  tandas.forEach(t=>t.ev.forEach((ev,i)=>{ if(ev && ev.t) l.push(Object.assign({}, ev, {app:t.app, eq:t.eq, ap:t.ap, subido:t.subido, o2:i, ch:Array.isArray(ev.ch)?ev.ch:[]})); }));
+  tandas.forEach(t=>t.ev.forEach((ev,i)=>{ if(ev && ev.t && (!t.fuera || regEnRango(ev.t) || regEnRango(t.subido))) l.push(Object.assign({}, ev, {app:t.app, eq:t.eq, ap:t.ap, subido:t.subido, o2:i, ch:Array.isArray(ev.ch)?ev.ch:[]})); }));
   return l.sort((a,b)=>b.t-a.t || b.o2-a.o2);
 }
 const REG_NOMBRE_APP = {C:'Combustibles', N:'Stock Nochero'};
@@ -3390,7 +3392,7 @@ function regTexto(h){
     case 'cobranza': return h.x ? `Borró el pago de ${h.x}` : `Registró el pago de ${h.n}`;
     case 'usuario': return h.m;
     case 'ajuste': return h.m;
-    case 'carga': return h.o && h.o!==h.q ? `En la planilla que estaba cargando ${h.o}` : (h.corr ? 'Corrigió la planilla desde el panel' : 'Cargó');
+    case 'carga': return h.rec ? `Cargó (no se había llegado a guardar: lo recuperó ${h.rec} en esa computadora)` : h.o && h.o!==h.q ? `En la planilla que estaba cargando ${h.o}` : (h.corr ? 'Corrigió la planilla desde el panel' : 'Cargó');
     default: return h.e+(h.m?': '+h.m:'');
   }
 }
@@ -3430,6 +3432,7 @@ function regSenales(tandas, hechos){
   // ¿Falta alguna tanda en el medio? Cada una nombra a la anterior de su equipo.
   const ids = new Set(tandas.map(t=>t.id)), primera = tandas.length ? tandas[0].id.slice(9,17) : '';
   tandas.forEach(t=>{
+    if(t.fuera) return;
     if(t.danada) add(3, 0, `Hay un tramo del registro dañado (${regEsc(t.id)})`);
     else{
       if(t.tocado) add(3, t.subido, `Un tramo del registro se modificó después de guardado (${regEsc(t.id)})`);
@@ -3449,8 +3452,9 @@ async function regAbrir(el){
   const mio = ++_regPedido;
   el.innerHTML = '<div class="card" id="reg-panel"><p style="margin:0;color:#6b7280;font-size:14px"><i class="ti ti-refresh"></i> Leyendo el registro…</p></div>';
   await regSubir();
-  const r = await regLeer(_regVista.desde, _regVista.hasta);
+  const {desde, hasta} = _regVista, r = await regLeer(fkMasDias(desde, -1), fkMasDias(hasta, 1));
   if(mio!==_regPedido || !regPuedeVer() || !document.getElementById('reg-panel')) return;
+  if(r.ok) r.tandas.forEach(t=>{ const d = t.id.slice(9,17); t.fuera = d<desde.replace(/-/g,'') || d>hasta.replace(/-/g,''); });
   _regDatos = r;
   regPintar();
 }
@@ -3473,7 +3477,7 @@ function regPintar(){
       const ch = v.que==='corregido' ? h.ch.filter(regCorrige) : h.ch;
       const det = ch.map(c=>`<div style="${regCorrige(c)?'background:#FAEEDA;border-radius:4px;padding:1px 5px;margin:1px 0;display:table':''}">${regEsc(c.c)}: ${regCorrige(c)?`<s>${regEsc(valor(c,c.a))}</s> → `:''}<b>${regEsc(regCorrige(c) && regIgual(c.d,null) ? 'quitado' : valor(c,c.d))}</b></div>`).join('');
       const tarde = h.subido && h.subido-h.t > 15*60000;
-      return `<tr class="reg-fila"><td style="white-space:nowrap;vertical-align:top">${v.desde!==v.hasta?regDia(h.t)+' ':''}${regHora(h.t)}${tarde?`<br><span style="font-size:11px;color:#854F0B">subió ${regDia(h.subido)} ${regHora(h.subido)}</span>`:''}</td><td style="vertical-align:top"><b>${regEsc(h.q||'—')}</b></td><td style="vertical-align:top;white-space:nowrap">${regEsc(regPl(h.p))}</td><td style="vertical-align:top;font-size:13px">${regEsc(regTexto(h))}${det}</td><td style="vertical-align:top;font-size:11.5px;color:#6b7280">${regEsc(REG_NOMBRE_APP[h.app]||'')}<br>${regEsc(h.ap||'')} · ${regEsc(h.eq||'')}</td></tr>`;
+      return `<tr class="reg-fila"><td style="white-space:nowrap;vertical-align:top">${(v.desde!==v.hasta || regFechaHora(h.t).fk!==v.desde)?regDia(h.t)+' ':''}${regHora(h.t)}${tarde?`<br><span style="font-size:11px;color:#854F0B">subió ${regDia(h.subido)} ${regHora(h.subido)}</span>`:''}</td><td style="vertical-align:top"><b>${regEsc(h.q||'—')}</b></td><td style="vertical-align:top;white-space:nowrap">${regEsc(regPl(h.p))}</td><td style="vertical-align:top;font-size:13px">${regEsc(regTexto(h))}${det}</td><td style="vertical-align:top;font-size:11.5px;color:#6b7280">${regEsc(REG_NOMBRE_APP[h.app]||'')}<br>${regEsc(h.ap||'')} · ${regEsc(h.eq||'')}</td></tr>`;
     };
     cuerpo = `
       <div id="reg-senales" style="margin:14px 0 6px"><strong style="font-size:14px">Para mirar primero</strong>
