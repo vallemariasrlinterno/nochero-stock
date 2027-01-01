@@ -578,7 +578,7 @@ const START_TI=0; // mañana
 const P0=19186;   // primera planilla
 const TURNOS=['mañana','tarde','noche'];
 const CATS=['Lubricantes','Minimercado','Gas + Hielo'];
-const APP_VERSION = '2026.12.30.1';
+const APP_VERSION = '2027.01.01.1';
 // Identifica a ESTA pantalla (esta pestaña, desde que se abrió) entre todas las que usan la plataforma
 const SESION = Math.random().toString(36).slice(2,10) + Date.now().toString(36).slice(-5);
 
@@ -3299,7 +3299,7 @@ function regAnotar(e, datos, quien){
     if(e==='carga' && ult && ult.e==='carga' && ult.q===ev.q && ult.p===ev.p && ult.o===ev.o){
       ev.ch.forEach(c=>{
         const y = ult.ch.find(x=>x.c===c.c);
-        if(y && regIgual(y.d, c.a)) y.d = c.d; else ult.ch.push(c);
+        if(y && regIgual(y.d, c.a)){ y.d = c.d; y.f = c.f; } else ult.ch.push(c);
       });
       ult.t = ev.t;
     } else t.ev.push(ev);
@@ -3385,7 +3385,7 @@ function regTexto(h){
     case 'salida': return 'Salió';
     case 'fallido': return h.m==='bloqueado' ? 'Quiso entrar estando bloqueado' : 'Contraseña incorrecta';
     case 'abrio': return 'Abrió la planilla'+(h.o && h.o!==h.q ? ' que estaba cargando '+h.o : '');
-    case 'cierre': return `Cerró la planilla: ${cierre()}`;
+    case 'cierre': return `Cerró la planilla${h.corte?' por cambio de precio':''}: ${cierre()}`;
     case 'reapertura': return `Reabrió la planilla${h.o?' que había cerrado '+h.o:''}: ${cierre()}`;
     case 'eliminado': return `Borró la planilla${h.o?' que había cerrado '+h.o:''}: ${cierre()}`;
     case 'recuperado': return 'Recuperó la planilla de la papelera';
@@ -3408,6 +3408,24 @@ function regSenales(tandas, hechos){
   });
   agrupar(viejo.filter(h=>h.e==='carga' && h.o && h.o!==h.q), h=>h.app+h.q+'|'+h.o+'|'+h.p).forEach(l=>{
     add(2, l[l.length-1].t, `<b>${regEsc(l[0].q)}</b> cambió la planilla <b>${regPl(l[0].p)}</b> que estaba cargando <b>${regEsc(l[0].o)}</b> (${l.reduce((n,h)=>n+h.ch.length,0)} cambios)`);
+  });
+  // Lecturas iniciales que no son las del cierre anterior, y precios: cuenta cómo quedaron, no las idas y vueltas
+  agrupar(viejo.filter(h=>h.e==='carga' && h.app==='C'), h=>h.p).forEach(l=>{
+    const ult = new Map(), pre = new Map();
+    l.forEach(h=>h.ch.forEach(c=>{
+      const m = /^Pico (\d+) inicial$/.exec(c.c);
+      if(m) ult.set(m[1], {h, c});
+      else if(/^Precio /.test(c.c)){ const v = pre.get(c.c); pre.set(c.c, {h, a:v ? v.a : c.a, d:c.d}); }
+    }));
+    ult.forEach(({h, c}, n)=>{
+      if(c.f===undefined || c.f===null || regIgual(c.d, null) || regIgual(c.d, c.f)) return;
+      const dif = Number(c.d) - Number(c.f);
+      add(2, h.t, `<b>${regEsc(h.q)}</b> cambió la lectura inicial del pico ${n} en la <b>${regPl(h.p)}</b>: puso ${regValor(c.d)} y el cierre anterior terminó en ${regValor(c.f)} (${Math.abs(dif).toLocaleString('es-AR')} litros ${dif>0?'menos':'más'} de venta)`);
+    });
+    const cam = [...pre].filter(x=>!regIgual(x[1].a, null) && !regIgual(x[1].a, x[1].d));
+    agrupar(cam.map(x=>Object.assign({n:x[0].replace('Precio ','')}, x[1])), x=>x.h.q).forEach(g=>{
+      add(g.some(x=>(Number(x.d)||0)<Number(x.a)) ? 2 : 1, g[g.length-1].h.t, `<b>${regEsc(g[0].h.q)}</b> cambió ${g.length>1?'los precios':'el precio'} en la <b>${regPl(g[0].h.p)}</b>: ${g.map(x=>`${regEsc(x.n)} de ${regPlata(x.a)} a ${regPlata(x.d)}`).join(', ')}`);
+    });
   });
   viejo.forEach(h=>{
     if(h.e==='carga') h.ch.forEach(c=>{
