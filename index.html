@@ -578,7 +578,7 @@ const START_TI=0; // mañana
 const P0=19186;   // primera planilla
 const TURNOS=['mañana','tarde','noche'];
 const CATS=['Lubricantes','Minimercado','Gas + Hielo'];
-const APP_VERSION = '2027.01.01.1';
+const APP_VERSION = '2027.01.01.2';
 // Identifica a ESTA pantalla (esta pestaña, desde que se abrió) entre todas las que usan la plataforma
 const SESION = Math.random().toString(36).slice(2,10) + Date.now().toString(36).slice(-5);
 
@@ -3281,6 +3281,29 @@ function regGuardarTanda(c, t){
   try{ localStorage.setItem(c, txt); delete _regMem[c]; }catch(e){ _regMem[c] = txt; }
 }
 function regQuitarTanda(c){ delete _regMem[c]; delete _regMias[c]; try{ localStorage.removeItem(c); }catch(e){} }
+function regNueva(){
+  const eq = regEquipo(), id = 'registro_'+regFechaHora(ahoraReal()).sello+'_'+eq+'_'+Math.random().toString(36).slice(2,8).padEnd(6,'0');
+  _regMias[REG_PREFIJO+id] = true;
+  return {clave:REG_PREFIJO+id, tanda:{id, act:Date.now(), v:1, app:REG_APP, eq, ap:regAparato(), prev:regEncadenar(id), ev:[]}};
+}
+// Cada tanda nombra a la anterior de este equipo
+function regEncadenar(id){
+  let prev = '';
+  try{ prev = localStorage.getItem('vm_reg_ultima') || ''; localStorage.setItem('vm_reg_ultima', id); }catch(_){}
+  return prev===id ? '' : prev;
+}
+// Las dos plataformas suben lo pendiente de cualquiera. Si la otra subió esta tanda cuando acá todavía se le
+// sumaban hechos, los que no llegaron a la base van en una continuación. Su nombre sale del de la tanda: si las dos
+// pestañas la arman a la vez, es la misma.
+function regContinuar(t, guardada){
+  const ya = (guardada && Array.isArray(guardada.ev)) ? guardada.ev : [];
+  const faltan = t.ev.filter((x,i)=>!ya[i] || (x.t>ya[i].t && JSON.stringify(x)!==JSON.stringify(ya[i])));
+  if(!faltan.length) return;
+  const id = t.id+'_'+ya.length, clave = REG_PREFIJO+id, otra = regLeerTanda(clave);
+  if(otra && otra.ev.length>=faltan.length) return;
+  _regMias[clave] = true;
+  regGuardarTanda(clave, Object.assign({}, t, {id, act:Date.now(), prev:otra ? otra.prev : regEncadenar(id), ev:faltan}));
+}
 
 // Anota un hecho. No tira nunca y no espera a nada.
 function regAnotar(e, datos, quien){
@@ -3288,11 +3311,7 @@ function regAnotar(e, datos, quien){
     const ev = Object.assign({t:Math.round(ahoraReal()), q:(quien!==undefined && quien!==null) ? quien : (currentUser ? currentUser.name : ''), e}, datos||{});
     if(!_regAbierta){
       if(regClaves().length >= REG_MAX_COLA) return;
-      const eq = regEquipo(), id = 'registro_'+regFechaHora(ahoraReal()).sello+'_'+eq+'_'+Math.random().toString(36).slice(2,8).padEnd(6,'0');
-      let prev = '';
-      try{ prev = localStorage.getItem('vm_reg_ultima') || ''; localStorage.setItem('vm_reg_ultima', id); }catch(_){}
-      _regAbierta = {clave:REG_PREFIJO+id, tanda:{id, act:Date.now(), v:1, app:REG_APP, eq, ap:regAparato(), prev, ev:[]}};
-      _regMias[_regAbierta.clave] = true;
+      _regAbierta = regNueva();
     }
     const t = _regAbierta.tanda, ult = t.ev[t.ev.length-1];
     // Varios cambios seguidos de la misma persona en la misma planilla van en un solo renglón
@@ -3328,7 +3347,11 @@ async function regSubir(){
       const texto = JSON.stringify(cuerpo);
       let r = await fbEscribirUnaVez(t.id, texto, REG_BASE, {noExiste:true});
       if(!r.ok && !r.conflicto && !r.incierto && r.status===400) r = await fbEscribirUnaVez(t.id, texto, REG_BASE, null);
-      if(r.ok || r.conflicto){ regQuitarTanda(c); continue; }
+      if(r.conflicto){                                                                   // ya estaba: ¿con todo?
+        const b = await fbLeer(t.id, REG_BASE);
+        if(b.ok){ regContinuar(t, b.datos); r = {ok:true}; } else r = {incierto:true};
+      }
+      if(r.ok){ if(JSON.stringify(regLeerTanda(c))===JSON.stringify(t)) regQuitarTanda(c); continue; }      // si mientras subía se le sumó algo, queda para la vuelta siguiente
       _regFreno = Date.now() + (r.incierto ? 20000 : 600000);                            // sin conexión, o la base no lo acepta
       break;
     }
@@ -3408,6 +3431,28 @@ function regSenales(tandas, hechos){
   });
   agrupar(viejo.filter(h=>h.e==='carga' && h.o && h.o!==h.q), h=>h.app+h.q+'|'+h.o+'|'+h.p).forEach(l=>{
     add(2, l[l.length-1].t, `<b>${regEsc(l[0].q)}</b> cambió la planilla <b>${regPl(l[0].p)}</b> que estaba cargando <b>${regEsc(l[0].o)}</b> (${l.reduce((n,h)=>n+h.ch.length,0)} cambios)`);
+  });
+  // La venta del Nochero que se cargó en Combustibles, contra el cierre de Stock Nochero de la misma planilla
+  const vc = {}, vn = {};
+  tandas.flatMap(t=>t.ev.filter(Boolean).map(e=>({app:t.app, e}))).sort((a,b)=>a.e.t-b.e.t).forEach(({app, e})=>{
+    const p = Number(e.p), correccion = e.e==='carga' && !!e.corr;
+    if(app==='C'){
+      if(e.e==='cierre') vc[p] = {t:e.t, q:e.q, v:Number(e.vn), corte:!!e.corte};            // sin el dato (versiones viejas) queda NaN: no se compara
+      else if(correccion && vc[p]) (e.ch||[]).forEach(c=>{ if(c.c==='Venta nochero') vc[p].v = Number(c.d)||0; });
+      else if(e.e==='reapertura' || e.e==='eliminado') delete vc[p];
+    } else if(e.e==='cierre') vn[p] = Number(e.tot);
+    else if(correccion || e.e==='reapertura' || e.e==='eliminado') delete vn[p];            // se tocó después del cierre: acá no se sabe en cuánto quedó
+  });
+  Object.keys(vc).map(Number).forEach(p=>{
+    const c = vc[p];
+    if(c.corte || !regEnRango(c.t)) return;
+    let v = 0, tot = NaN;                      // un turno cortado por cambio de precio son varias planillas y un solo cierre en Stock Nochero
+    for(let n=p; n===p || esPlanillaCortada(n); n--){
+      v += vc[n] ? vc[n].v : NaN;
+      if(vn[n]!==undefined) tot = (tot||0) + vn[n];
+    }
+    const dif = Math.round(v - tot);           // si falta alguno de los datos queda NaN: no se dice nada
+    if(dif) add(2, c.t, `En la <b>${regPl(p)}</b>, <b>${regEsc(c.q)}</b> puso ${regPlata(v)} de Venta Nochero y Stock Nochero cerró con ${regPlata(tot)}: ${regPlata(Math.abs(dif))} de ${dif>0?'más':'menos'}`);
   });
   // Lecturas iniciales que no son las del cierre anterior, y precios: cuenta cómo quedaron, no las idas y vueltas
   agrupar(viejo.filter(h=>h.e==='carga' && h.app==='C'), h=>h.p).forEach(l=>{
